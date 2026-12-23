@@ -1,0 +1,38 @@
+{
+  "version": 3,
+  "projectRef": "abcdefghijklmnopqrst",
+  "backupDirectory": "./portabase-capsules",
+  "statusDirectory": "./portabase-status",
+  "provider": {
+    "type": "google-drive",
+    "remote": "gdrive",
+    "path": "/Portabase"
+  },
+  "capture": {
+    "database": true,
+    "storage": true,
+    "functions": true
+  },
+  "storage": {
+    "skipUnchanged": true
+  },
+  "encryption": {
+    "passphraseEnv": "PORTABASE_ENCRYPTION_PASSPHRASE"
+  },
+  "retention": {
+    "keepLast": 30,
+    "pruneAfterBackup": false
+  },
+  "schedule": {
+    "everyHours": 6
+  },
+  "cloud": {
+    "enabled": false,
+    "endpointEnv": "PORTABASE_CLOUD_URL",
+    "tokenEnv": "PORTABASE_CLOUD_TOKEN",
+    "agentId": null
+  },
+  "alerts": {
+    "webhookEnv": "PORTABASE_ALERT_WEBHOOK_URL"
+  }
+}

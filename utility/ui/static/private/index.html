@@ -1,0 +1,597 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Portabase · Private recovery runner</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body class="setup-pending">
+  <div class="float-backdrop">
+  <div id="floatWindow" class="float-window">
+  <button id="floatClose" class="float-close" type="button" aria-label="Close">&times;</button>
+  <header class="runner-header" id="floatDragHandle">
+    <a class="runner-brand" href="#top" aria-label="Private runner home">
+      <span class="runner-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+      <span><strong>PORTABASE</strong><small>PRIVATE RECOVERY RUNNER</small></span>
+    </a>
+    <div class="header-actions">
+      <div class="header-state"><span class="pulse" aria-hidden="true"></span> Customer controlled boundary</div>
+      <button id="openSealInfo" class="seal-button" type="button">How the seal works</button>
+      <button id="openVerifiability" class="seal-button" type="button">Verifiability</button>
+      <button id="openCloseZipper" class="seal-button" type="button">Close the zipper</button>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero" aria-labelledby="page-title">
+      <div>
+        <p class="eyebrow">Private runner setup</p>
+        <h1 id="page-title">Connect your Supabase project</h1>
+        <p class="intro">Enter four values. The runner will privately inspect and protect your Database, Auth, Storage, and Edge Functions.</p>
+      </div>
+      <dl class="binding" aria-label="Runner binding">
+        <div><dt>Source project</dt><dd><code id="project">Loading…</code></dd></div>
+        <div><dt>Runner</dt><dd><code id="runner">—</code></dd></div>
+        <div><dt>Runtime</dt><dd id="runtimeStatus">Checking…</dd></div>
+        <div><dt>Private state</dt><dd id="localStateStatus">Checking…</dd></div>
+      </dl>
+    </section>
+
+    <div class="boundary-strip" role="note">
+      <strong>Private boundary</strong>
+      <span>No inventory names, credentials, passphrases, or diagnostic logs are sent to the PortaBase account service.</span>
+    </div>
+
+    <section class="execution-map" aria-labelledby="execution-heading">
+      <div class="section-heading">
+        <div><p class="eyebrow">Execution boundary</p><h2 id="execution-heading">What runs in your browser, runner, and PortaBase</h2></div>
+        <span class="private-chip">SAME ORIGIN UI</span>
+      </div>
+      <div class="execution-grid">
+        <article><span class="execution-number">01</span><div><strong>Your browser</strong><p>Displays this runner-provided page, filters the inventory, calculates your table exclusions, and opens help. Values you type exist briefly in browser memory, travel only to this runner’s origin, and are cleared from the form after saving.</p></div></article>
+        <article><span class="execution-number">02</span><div><strong>Your Linux runner</strong><p>Holds Supabase credentials and the passphrase, probes Supabase, persists private SQLite history, captures data, encrypts capsules, and performs recovery.</p></div></article>
+        <article><span class="execution-number">03</span><div><strong>PortaBase account service</strong><p>Validates subscription access and receives an opaque job reference plus fixed safe telemetry. It does not receive inventory names, credentials, passphrases, or diagnostic logs.</p></div></article>
+      </div>
+      <p class="execution-note"><strong>The backup does not run in the browser.</strong> Closing this page does not move sensitive work to PortaBase. An admitted job runs in the customer-bound Linux runner.</p>
+    </section>
+
+    <p id="error" class="error" role="alert" hidden></p>
+
+    <section class="data-path" aria-labelledby="path-heading">
+      <div class="section-heading">
+        <div><p class="eyebrow">Data path</p><h2 id="path-heading">Source to recovery target</h2></div>
+        <span class="section-note">Outbound connections only</span>
+      </div>
+      <ol class="path-rail">
+        <li><span class="stage-number">01</span><div><strong>Source Supabase</strong><small id="sourceStatus">Needs configuration</small></div></li>
+        <li><span class="stage-number">02</span><div><strong>Scratch volume</strong><small id="scratchStatus">Checking capacity</small></div></li>
+        <li><span class="stage-number">03</span><div><strong>Encrypted capsule</strong><small id="capsuleStatus">Passphrase required</small></div></li>
+        <li><span class="stage-number">04</span><div><strong>Recovery target</strong><small id="targetStatus">Configure when restoring</small></div></li>
+      </ol>
+      <div class="runner-storage-summary">
+        <span>Runner storage</span>
+        <strong id="runnerStorageAvailable">Checking…</strong>
+        <small id="runnerStorageNeeded">Working space for the encrypted backup.</small>
+        <div id="runnerStorageMeter" class="runner-storage-meter" role="progressbar" aria-label="Runner storage percentage free" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i id="runnerStorageBar"></i></div>
+      </div>
+    </section>
+
+    <div class="connections-only">
+      <section class="connections" aria-labelledby="connections-heading">
+        <div class="section-heading">
+          <div><p class="eyebrow">One-time setup</p><h2 id="connections-heading">Connect your Supabase project</h2></div>
+          <span class="private-chip">RUNNER ONLY</span>
+        </div>
+        <p class="setup-reassurance">Everything you enter stays inside this runner. It is never sent to your PortaBase account.</p>
+        <div class="form-action"><button id="openConnectModal" type="button">Connect your Supabase project</button><span id="connectionMessage" role="status">Opens one step-by-step window for the URL and four values.</span></div>
+
+        <div id="sourceConfiguredPanel" class="connection-saved" hidden>
+          <div class="saved-check" aria-hidden="true">✓</div>
+          <div>
+            <h3>All four values saved securely</h3>
+            <p id="sourceSavedMessage">They are stored inside this runner. You will not need to enter them again.</p>
+          </div>
+          <div class="saved-actions">
+            <button id="inspectSavedSource" type="button">Inspect project</button>
+            <button id="editSourceConnections" class="quiet" type="button">Change saved values</button>
+          </div>
+        </div>
+
+        <details class="recovery-fields">
+          <summary>What happens if I don't set a target project? <span>Capsule-only restore</span></summary>
+          <p>Uncheck "Also restore automatically into a target project" above and the destination boxes disappear — the encrypted capsule still goes to your configured storage destination (S3, Dropbox, local disk, etc.) every time, you just restore it yourself when needed:</p>
+          <div class="technical-table" role="table" aria-label="What's inside the capsule">
+            <div class="technical-row heading" role="row"><span>Contains</span><span>What it is</span><span>Where it lands</span></div>
+            <div class="technical-row" role="row"><strong>Database backup file</strong><span>A full dump of your Postgres database</span><span>Inside the capsule</span></div>
+            <div class="technical-row" role="row"><strong>Edge Function DDLs</strong><span>The source/definition of every captured Edge Function</span><span>Inside the capsule</span></div>
+            <div class="technical-row" role="row"><strong>Binary objects</strong><span>Every file from Storage buckets that are not excluded</span><span>Inside the capsule</span></div>
+          </div>
+          <h3>How to get it back out, later, yourself</h3>
+          <ol class="help-steps">
+            <li>Find the finished capsule at your configured destination — for example, an object in your S3 bucket (under the prefix set in this runner's config), or a file in the Dropbox/Google Drive folder you pointed it at. It is a single opaque, encrypted file; nothing about it is readable without your capsule passphrase.</li>
+            <li>Download that file to any machine with this runner's CLI installed (it does not have to be this runner — the capsule and the passphrase are enough).</li>
+            <li>Run the CLI's restore command against it with your capsule passphrase. That decrypts the capsule and unpacks the database backup file, the Edge Function DDLs, and the binary objects into plain files on disk.</li>
+            <li>From there: load the database backup file into any Postgres instance (a new Supabase project, or your own server), redeploy the Edge Functions from their DDLs, and copy the binary objects into whatever Storage/bucket you want them in. None of this requires PortaBase or an internet connection — it's your data, your passphrase, your choice of destination.</li>
+          </ol>
+          <p class="fine-print">Choosing this means PortaBase never automates the restore step for you. That's the trade-off for not configuring a live target project.</p>
+        </details>
+      </section>
+
+      <section class="capacity" aria-labelledby="capacity-heading" hidden aria-hidden="true">
+        <div class="section-heading">
+          <div><p class="eyebrow">Scratch planning</p><h2 id="capacity-heading">Capture workspace</h2></div>
+          <span id="capacityBadge" class="status-chip neutral">Waiting</span>
+        </div>
+        <p>The current engine keeps the selected raw capture while it creates the archive and encrypted capsule. Plan for everything that is not excluded, not only the largest object.</p>
+        <div class="capacity-numbers">
+          <div><span>Included source</span><strong id="selectedSize">—</strong></div>
+          <div><span>Planning reserve</span><strong id="requiredSize">—</strong></div>
+          <div><span>Free scratch</span><strong id="freeSize">—</strong></div>
+        </div>
+        <div class="meter" role="progressbar" aria-label="Scratch planning usage" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i id="capacityBar"></i></div>
+        <p id="capacityDetail" class="fine-print">Reading the configured runner volume.</p>
+        <div class="storage-split">
+          <div><strong>Durable</strong><span>SQLite, configuration, journals, history</span></div>
+          <div><strong>Ephemeral</strong><span>Raw capture, archive, encrypted output overlap</span></div>
+        </div>
+      </section>
+    </div>
+
+    <section class="inventory" aria-labelledby="inventory-heading">
+      <div class="section-heading inventory-heading">
+        <div><p class="eyebrow">Source probe</p><h2 id="inventory-heading">Table exclusions</h2></div>
+        <button id="refresh" type="button">Probe source now</button>
+      </div>
+      <p id="loaded">Configure the source connection, then run a read only probe.</p>
+      <p class="fine-print">All tables included — new tables are included automatically. Untick a table or bucket to exclude it; only your exclusions are saved.</p>
+
+      <div class="metric-grid" aria-label="Included inventory totals" aria-live="polite">
+        <article><span>Included tables</span><strong id="tableCount">—</strong><small id="databaseSize">No probe</small></article>
+        <article><span>Included rows</span><strong id="estimatedRows">—</strong><small>Postgres estimate</small></article>
+        <article><span>Included buckets</span><strong id="bucketCount">—</strong><small id="storageSize">No probe</small></article>
+        <article><span>Included objects</span><strong id="objectCount">—</strong><small>Whole buckets</small></article>
+        <article><span>Edge Functions</span><strong id="functionCount">—</strong><small>Management token scope</small></article>
+      </div>
+
+      <div class="filter-bar" aria-label="Inventory filters">
+        <label class="search-field"><span class="sr-only">Filter by keyword</span><input id="keyword" type="search" placeholder="Filter by table or bucket keyword"></label>
+        <label><span class="sr-only">Filter tables by schema</span><select id="schema"><option value="">All schemas</option></select></label>
+        <label><span class="sr-only">Filter buckets</span><select id="bucketFilter"><option value="">All buckets</option></select></label>
+        <button id="resetSelections" class="secondary" type="button" title="Include everything again and delete the saved selection from your vault">Reset selections</button>
+        <button id="selectVisible" class="quiet" type="button">Include visible</button>
+        <button id="clearVisible" class="quiet" type="button">Exclude visible</button>
+        <span id="visibleCount" class="filter-count">No inventory</span>
+      </div>
+
+      <div class="inventory-grid">
+        <div class="inventory-panel">
+          <div class="panel-title"><h3>Database tables</h3><span>schema · rows · total size</span></div>
+          <div class="column-head table-columns" aria-label="Sortable database columns">
+            <button class="sort-header" type="button" data-sort-kind="tables" data-sort-key="selected">Included</button>
+            <button class="sort-header" type="button" data-sort-kind="tables" data-sort-key="name">Table</button>
+            <button class="sort-header" type="button" data-sort-kind="tables" data-sort-key="count">Rows</button>
+            <button class="sort-header" type="button" data-sort-kind="tables" data-sort-key="bytes">Size</button>
+          </div>
+          <div id="tables" class="choices"></div>
+        </div>
+        <div class="inventory-panel">
+          <div class="panel-title"><h3>Storage buckets</h3><span>Included by default · untick to exclude the whole bucket</span></div>
+          <div class="column-head bucket-columns" aria-label="Sortable Storage columns">
+            <button class="sort-header" type="button" data-sort-kind="buckets" data-sort-key="selected">Included</button>
+            <button class="sort-header" type="button" data-sort-kind="buckets" data-sort-key="name">Bucket</button>
+            <button class="sort-header" type="button" data-sort-kind="buckets" data-sort-key="count">Objects</button>
+            <button class="sort-header" type="button" data-sort-kind="buckets" data-sort-key="bytes">Bucket total</button>
+          </div>
+          <div id="buckets" class="choices"></div>
+        </div>
+      </div>
+    </section>
+
+    <div class="two-column lower-grid">
+      <section class="review" aria-labelledby="review-heading">
+        <p class="eyebrow">Backup job</p>
+        <h2 id="review-heading">Prepare this backup</h2>
+        <p id="summary" class="selection-summary" role="status">No inventory loaded.</p>
+        <p id="selectionPersistence" class="fine-print" aria-live="polite">Your exclusions are saved in this runner and, encrypted, in your own vault.</p>
+        <p class="fine-print">Sizes are source estimates. Scratch planning is conservative and does not prove final capsule size or restore success.</p>
+        <label class="check-row"><input id="incremental" type="checkbox"><span>Reuse unchanged binary files when the runner has a matching private cache</span></label>
+        <label class="check-row"><input id="skipUnchangedFiles" type="checkbox" checked aria-describedby="skipUnchangedFilesHelp"><span>Skip unchanged files</span></label>
+        <p id="skipUnchangedFilesHelp" class="fine-print">Tables and edge functions are always fully backed up. Files in storage are only sent when they're new or changed.</p>
+        <label class="check-row"><input id="empty" type="checkbox"><span>I intend to exclude every table and bucket</span></label>
+        <button id="save" type="button" disabled>Create private job reference</button>
+      </section>
+
+      <section class="telemetry" aria-labelledby="telemetry-heading">
+        <p class="eyebrow">Evidence boundary</p>
+        <h2 id="telemetry-heading">Local detail, safe status outside</h2>
+        <p>Detailed events stay in the runner SQLite database. PortaBase receives only fixed operational fields used for subscription enforcement, job state, and proof of delivery.</p>
+        <div class="telemetry-fields" aria-label="Allowed outbound telemetry fields">
+          <span>status</span><span>phase</span><span>duration</span><span>byte counts</span><span>object counts</span><span>verification</span><span>capsule hashes</span>
+        </div>
+        <h3>Recent private activity</h3>
+        <ol id="events" class="event-list"><li><span>No local events yet</span></li></ol>
+      </section>
+    </div>
+
+    <section id="saved" class="saved" aria-labelledby="saved-heading" hidden>
+      <div><p class="eyebrow">Immutable runner configuration</p><h2 id="saved-heading">Private job reference created</h2></div>
+      <p>Your table exclusions remain inside this runner. The opaque reference contains no table names, bucket names, credentials, or passphrase and can be submitted through the PortaBase account console.</p>
+      <pre id="intent" aria-label="Opaque job reference"></pre>
+      <button id="download" type="button">Download job reference</button>
+    </section>
+
+    <footer>
+      <strong>Loopback runner interface</strong>
+      <span>This screen is served by the runner at 127.0.0.1. Protect the durable volume with customer controlled disk encryption and operating system access controls.</span>
+    </footer>
+  </main>
+  </div>
+  </div>
+  <dialog id="sealInfo" class="seal-dialog" aria-labelledby="seal-title">
+    <div class="modal-rule"></div>
+    <div class="modal-body">
+      <div class="modal-status bad"><span aria-hidden="true">!</span> CURRENT BUILD · SEAL NOT VERIFIED</div>
+      <h2 id="seal-title">How the private runner seal works</h2>
+      <p class="modal-lead">The finished seal gives you the only secret key that can unlock this runner. PortaBase keeps administrative control of the cloud service so we can maintain billing and terminate the runner, but the key is never stored in the PortaBase account system.</p>
+      <div class="plain-grid">
+        <article><span>YOU CAN</span><strong>Unlock and operate it</strong><p>Use your recovery key to open the private dashboard, release a scheduled job, review local history, and recover a capsule.</p></article>
+        <article><span>PORTABASE CAN</span><strong>Stop or terminate it</strong><p>We can validate the subscription, receive safe status, and terminate the cloud resource. Those controls do not provide the customer key.</p></article>
+        <article><span>PORTABASE CANNOT</span><strong>Open or run it while sealed</strong><p>Without your key, we cannot open its private state, read Supabase credentials, start a backup or replay, or decrypt a capsule.</p></article>
+      </div>
+      <div class="modal-warning"><strong>Why the warning is shown now</strong><p>This development build has the isolated loopback interface and private storage boundary, but its stored credential file is not encrypted by a customer key yet. An infrastructure administrator could still read it. The runner must not display “Sealed” until customer key encryption and denial checks pass.</p></div>
+      <button id="openTechnicalInfo" class="technical-link" type="button">A deeper technical explanation of the runner.</button>
+      <p class="modal-foot">If the recovery key is lost, PortaBase cannot recreate it. Keep the recovery copy outside the runner.</p>
+      <button id="closeSealInfo" type="button">I understand the current status</button>
+    </div>
+  </dialog>
+  <dialog id="technicalInfo" class="technical-dialog" aria-labelledby="technical-title">
+    <div class="modal-rule"></div>
+    <div class="modal-body">
+      <p class="eyebrow">Technical boundary</p>
+      <h2 id="technical-title">How the customer-controlled runner works</h2>
+      <p class="modal-lead">This view exposes the engineering detail intentionally hidden from the guided setup. It distinguishes the current development build from the controls the sealed Linux runner must prove before release.</p>
+
+      <section class="technical-section">
+        <h3>Execution path</h3>
+        <div class="technical-flow" aria-label="Runner execution path">
+          <div><span>1</span><strong>Browser</strong><p>Renders a page served by the runner, accepts the four setup values, filters inventory, and displays progress. It does not perform the backup.</p></div>
+          <div><span>2</span><strong>Linux runner</strong><p>Connects to Supabase, inventories data, captures everything not excluded, builds the archive, encrypts the capsule, and performs recovery.</p></div>
+          <div><span>3</span><strong>Customer vault</strong><p>Receives the encrypted capsule in customer-controlled storage. Recovery requires the capsule and its separate passphrase.</p></div>
+        </div>
+      </section>
+
+      <section class="technical-section">
+        <h3>Where sensitive values exist</h3>
+        <div class="technical-table" role="table" aria-label="Sensitive value locations">
+          <div class="technical-row heading" role="row"><span>Material</span><span>Location</span><span>PortaBase account service</span></div>
+          <div class="technical-row" role="row"><strong>Supabase credentials</strong><span>Runner private state and process memory</span><span>Not sent</span></div>
+          <div class="technical-row" role="row"><strong>Capsule passphrase</strong><span>Runner private state and process memory</span><span>Not sent</span></div>
+          <div class="technical-row" role="row"><strong>Inventory names</strong><span>Runner SQLite database</span><span>Not sent</span></div>
+          <div class="technical-row" role="row"><strong>Raw backup bytes</strong><span>Runner scratch volume during a job</span><span>Not sent</span></div>
+          <div class="technical-row" role="row"><strong>Encrypted capsule</strong><span>Customer-selected vault</span><span>Opaque ciphertext only if explicitly routed there</span></div>
+        </div>
+        <p class="technical-caveat"><strong>Current build:</strong> the credential file has restrictive file permissions, but it is not yet encrypted with a customer-held recovery key. A host administrator could read it. That limitation is why the runner is marked <em>Seal not verified</em>.</p>
+      </section>
+
+      <section class="technical-section split">
+        <div>
+          <h3>Network boundary</h3>
+          <ul>
+            <li>The current development dashboard binds to <code>127.0.0.1</code> and requires a random launch token.</li>
+            <li>The production design permits runner-originated connections to the bound Supabase project, the customer vault, and PortaBase subscription and status endpoints.</li>
+            <li>Supabase credentials, passphrases, inventory names, object paths, and diagnostic logs are excluded from PortaBase telemetry.</li>
+            <li>Outbound-only production networking remains a deployment requirement and is not proven by this Windows preview.</li>
+          </ul>
+        </div>
+        <div>
+          <h3>Storage boundary</h3>
+          <ul>
+            <li><strong>Durable:</strong> configuration, SQLite inventory, table exclusion history, and local evidence.</li>
+            <li><strong>Scratch:</strong> captured data, archive construction, and encrypted-output overlap during a job.</li>
+            <li>The UI reports capacity only from the Linux runner filesystem. It refuses to present the operator workstation disk as runner capacity.</li>
+            <li>Scratch deletion does not replace capsule encryption or durable-state protection.</li>
+          </ul>
+        </div>
+      </section>
+
+      <section class="technical-section">
+        <h3>Technology used: AWS</h3>
+        <p>When the destination for an encrypted capsule is configured as Amazon S3, here is exactly what that means and doesn't mean:</p>
+        <div class="technical-table" role="table" aria-label="AWS technology boundaries">
+          <div class="technical-row heading" role="row"><span>Piece</span><span>What it does</span><span>What reaches your browser</span></div>
+          <div class="technical-row" role="row"><strong>Amazon S3</strong><span>Durable object storage that holds the finished, already-encrypted capsule file(s). S3 itself never sees plaintext — it stores opaque ciphertext bytes like any other object.</span><span>Nothing; uploads happen runner-to-S3 directly</span></div>
+          <div class="technical-row" role="row"><strong>AWS access keys</strong><span>Used only by the Linux runner process to authenticate the upload (<code>PutObject</code>) to the configured bucket/prefix.</span><span>Not sent; keys live in runner environment variables only</span></div>
+          <div class="technical-row" role="row"><strong>Bucket ownership</strong><span>Either a bucket in your own AWS account (you hold the keys and the bill) or a PortaBase-managed bucket, depending on how this runner's destination is configured.</span><span>Shown as a destination kind only — bucket name/prefix stay private to the runner's config</span></div>
+        </div>
+        <p class="technical-caveat">S3 provides durability and access control for the stored object; it is not itself what keeps the data private — the AES-256-GCM encryption performed by the runner before upload is what does that. A party with only S3 read access, lacking your capsule passphrase, holds unreadable ciphertext.</p>
+      </section>
+
+      <section class="technical-section">
+        <h3>Owning the runner vs. seeing inside it</h3>
+        <p>PortaBase's cloud account is the one that provisions, bills, and can start, stop, or terminate this runner's compute resource. That is a real, meaningful form of ownership — and it is deliberately kept separate from the ability to read anything running on it.</p>
+        <p>Think of it like renting a tent at a campground. We — the campground — own the land and own the tent itself. We can see the tent standing there, bill you for the site, and take the tent down once you check out. But once you're inside with the flap zipped shut, that's it: we have no window, no second key, no way to see what you brought in or what you're doing in there. Owning the tent and the ground it sits on is not the same thing as being able to see inside it once it's zipped.</p>
+        <div class="technical-table" role="table" aria-label="Ownership versus visibility">
+          <div class="technical-row heading" role="row"><span>Control</span><span>PortaBase account</span><span>You</span></div>
+          <div class="technical-row" role="row"><strong>Provision / bill / terminate the compute resource</strong><span>Yes — this is infrastructure ownership, same as any cloud bill</span><span>No</span></div>
+          <div class="technical-row" role="row"><strong>Start or stop the runner process</strong><span>Yes, via the subscription/control plane</span><span>Yes, from this private interface</span></div>
+          <div class="technical-row" role="row"><strong>Read Supabase credentials, the capsule passphrase, or inventory names</strong><span>No — these never leave this runner's private state</span><span>Yes — you entered them here</span></div>
+          <div class="technical-row" role="row"><strong>Decrypt a capsule or read its contents</strong><span>No — requires your passphrase, which PortaBase does not hold</span><span>Yes</span></div>
+        </div>
+        <p class="technical-caveat"><strong>Current build caveat:</strong> right now, the zipper doesn't actually lock. This development build's private state file is not yet encrypted with a customer-held key, so campground staff with direct access to the tent pole — a host administrator with direct machine access — could currently still unzip the flap and read what's inside. The separation described above is the architecture we are building toward, not yet a proven guarantee. That's exactly why this runner is marked "Seal not verified": we won't call the tent "zipped and sealed" until that customer-held-key encryption, and the denial checks in the release-proof list below, actually pass.</p>
+        <p class="bottom-line-claim">Bottom line: once customer-held-key encryption ships, standbyaccount.com — and anyone else — will be unable to read or access your Supabase secrets. The runner itself will not even run without your key: it can sit anywhere, but its credentials and everything in its internal storage will be encrypted with that key, so execution requires it too.</p>
+      </section>
+
+      <section class="technical-section split">
+        <div>
+          <h3>Evidence and provability</h3>
+          <ul>
+            <li>Runner-local SQLite records inventory revisions, table exclusions, and operational events.</li>
+            <li>Capsule hashes and byte counts can prove which encrypted artifact was produced and delivered.</li>
+            <li>A fixed telemetry allowlist limits outbound status to job state, phase, duration, counts, verification results, and capsule hashes.</li>
+            <li>Provider logs, network-flow evidence, immutable audit retention, and negative access tests are needed to support stronger administrative-access claims.</li>
+          </ul>
+        </div>
+        <div>
+          <h3>Release proof still required</h3>
+          <ol>
+            <li>Encrypt credentials and private SQLite state with a customer-held recovery key.</li>
+            <li>Demonstrate that PortaBase administration cannot unlock state or start a job without that key.</li>
+            <li>Deploy the real Linux runner with durable state and bounded scratch storage.</li>
+            <li>Prove outbound network restrictions and subscription-key refusal behavior.</li>
+            <li>Complete a backup, capsule verification, isolated restore, cutover, and rollback drill.</li>
+          </ol>
+        </div>
+      </section>
+
+      <section class="technical-section">
+        <h3>What if I lose the encryption key for my runner?</h3>
+        <p>There is no recovery option. Nobody — including PortaBase — can get back into a runner once its key is lost.</p>
+        <p>You can always create a new runner from your standbyaccount.com account. On the new runner you will need to re-enter your Supabase credentials and run a fresh inventory probe.</p>
+        <p>The manifests and logs kept inside the old runner are lost along with it — they live only in that runner's own encrypted local state. In practice this means your next backup starts over as a full backup: an incremental backup depends on the old runner's local history to know what changed, and that history no longer exists.</p>
+        <p class="technical-caveat">Keep your key somewhere durable outside the runner. There is no password-reset flow for it.</p>
+      </section>
+
+      <div class="technical-actions">
+        <button id="backToSealInfo" class="quiet" type="button">Back to simple explanation</button>
+        <button id="closeTechnicalInfo" type="button">Close</button>
+      </div>
+    </div>
+  </dialog>
+  <dialog id="verifiabilityInfo" class="technical-dialog" aria-labelledby="verifiability-title">
+    <div class="modal-rule"></div>
+    <div class="modal-body">
+      <p class="eyebrow">Verify it yourself</p>
+      <h2 id="verifiability-title">Verifiability</h2>
+      <p class="modal-lead">This page is the only code running in your browser for this runner. You do not have to take that on faith — you can check it yourself with tools already built into your browser.</p>
+
+      <p class="modal-lead">Think of it like watching a restaurant kitchen through a glass wall instead of being told "trust us, it's clean back there." You don't need to be a chef to look through the glass and see for yourself that nothing shady is happening — you can watch exactly what goes in and what comes out. The sections below are that glass wall: a quick look tells most people what they need to know, and if you do know how to cook, the same glass wall lets you check the actual technique, not just the vibe.</p>
+
+      <section class="technical-section">
+        <h3>What the hash proves</h3>
+        <p>Every asset this page loads (<code>/app.js</code>, <code>/app.css</code>, this HTML) can be hashed and compared against the published source so you can confirm the bytes you downloaded match a specific, reviewable version. A matching hash tells you <strong>which exact code you received</strong>; it does not by itself prove that code is safe or bug-free — that still requires reading it or trusting a review of it.</p>
+      </section>
+
+      <section class="technical-section">
+        <h3>Check it with your browser's developer tools</h3>
+        <p>If you just want to glance and move on:</p>
+        <ol class="help-steps">
+          <li>Open developer tools (<code>F12</code>, or <code>Ctrl+Shift+I</code> / <code>Cmd+Option+I</code> on Mac) before or while this page is open.</li>
+          <li><strong>Network tab:</strong> reload this page, then look at every request this tab makes. Every single one should go to <code>127.0.0.1</code> (this runner, on your own machine) — none should go to <code>standbyaccount.com</code>, Supabase, or any other external host. That is the "no leakage" claim, directly observable, not asserted.</li>
+          <li><strong>Sources / Debugger tab:</strong> open <code>app.js</code> as served to this tab and read it, or save it from there, to see exactly what executed — not a summary of it.</li>
+          <li><strong>Application / Storage tab:</strong> confirm nothing is written to third-party cookies, external storage, or cross-origin <code>localStorage</code> — this page only talks to itself.</li>
+        </ol>
+        <p>If you want to actually verify rather than eyeball it:</p>
+        <ul class="help-steps">
+          <li><strong>The browser enforces this, it's not just a promise.</strong> Check the Network tab's response headers for this document and you'll find <code>Content-Security-Policy: connect-src 'self'; script-src 'self'; default-src 'none'</code>. That header is read and enforced by the browser engine itself — if this page's own code tried to call any host other than this runner, or run an inline/injected script, the browser would block it and log a CSP violation to the Console tab. You're not trusting our claim; you're trusting your browser's CSP implementation, which you can audit independently of us.</li>
+          <li><strong>Filter the Network tab by type</strong> (XHR/Fetch, WS, Other) rather than just eyeballing the list — a quiet background <code>WebSocket</code>, <code>fetch(..., {keepalive:true})</code>, or <code>navigator.sendBeacon()</code> call is easy to miss in an unfiltered waterfall. The CSP above blocks all three to non-`self` origins regardless, but filtering lets you confirm there are zero such calls at all, even to this runner.</li>
+          <li><strong>Hash what's actually running, from the Console tab, without trusting any hash we show you:</strong>
+            <pre class="code-block">crypto.subtle.digest('SHA-256', await (await fetch('/app.js')).arrayBuffer())
+  .then(b => [...new Uint8Array(b)].map(x => x.toString(16).padStart(2,'0')).join(''))
+  .then(console.log)</pre>
+            Paste that into the Console, compare the printed hex digest against the hash published alongside a tagged release/commit of this file in the public repository. A match proves this tab is running that exact reviewed source, byte for byte — independent of anything this page itself displays.
+          </li>
+          <li><strong>View source vs. rendered DOM:</strong> <code>Ctrl+U</code> (view-source) shows what the server sent; the Elements/Inspector tab shows what's rendered now. Because <code>script-src 'self'</code> forbids inline <code>&lt;script&gt;</code> and <code>onclick="…"</code>-style handlers, every behavior on this page must live in the external <code>app.js</code> you can hash and read — there's no hidden inline code path to miss.</li>
+        </ul>
+      </section>
+
+      <section class="technical-section">
+        <h3>Download the client-side code</h3>
+        <p>These are the exact files this browser tab is currently running — not a separate copy that could drift from what executed. Downloading gives you a local copy to diff against the public repository's source offline, outside the browser.</p>
+        <div class="modal-actions">
+          <a id="downloadAppJs" class="button-link" href="/app.js" download="portabase-runner-app.js">Download app.js</a>
+          <a id="downloadAppCss" class="button-link" href="/app.css" download="portabase-runner-app.css">Download app.css</a>
+        </div>
+        <p class="fine-print">This download only includes the browser-side setup page. The runner's own backend code (Supabase capture, encryption, and recovery logic) runs on the Linux runner, not in this tab; see “How the seal works” → the deeper technical explanation for that boundary.</p>
+      </section>
+
+      <section class="technical-section">
+        <h3>Why there's also a Windows desktop app</h3>
+        <p>Everything above — the live hash check, the Network tab inspection, the CSP enforcement — describes this browser-served setup page specifically, which runs by typing a command yourself and already having Node.js installed on your machine. Most people don't want to install Node.js just to run a backup tool, so Portabase also ships a Windows desktop app (built with Electron) that bundles Node.js inside it. You open it like any other Windows program — nothing extra to install. That convenience is the <strong>only</strong> reason the desktop app exists; it runs the exact same open-source engine underneath, not a different one.</p>
+        <p>That convenience comes with a different, weaker verifiability story, and you should know the difference rather than assume the claims above transfer automatically:</p>
+        <ul class="help-steps">
+          <li><strong>What's still true:</strong> the desktop app is not compiled to machine code or obfuscated. It ships as a plain archive (<code>app.asar</code>) containing the same JavaScript and HTML published in the public repository — extractable with any <code>asar</code> tool and readable like any other source file.</li>
+          <li><strong>What's not possible there:</strong> the live, hash-it-from-the-console check above only works because this page is served over HTTP and you can <code>fetch()</code> it yourself. The desktop app isn't served that way, so there is no equivalent "paste this into the console" step for it.</li>
+          <li><strong>What's not yet true:</strong> there is no reproducible build process proving a specific downloaded installer was built, byte for byte, from a specific tagged commit without alteration. Unlike this page, you cannot currently prove the packaged app matches the published source cryptographically — only that the source inside it is plain, unobfuscated JavaScript you can extract and compare by hand against the matching tagged release in the public repository.</li>
+        </ul>
+      </section>
+
+      <div class="technical-actions">
+        <button id="closeVerifiabilityInfo" type="button">Close</button>
+      </div>
+    </div>
+  </dialog>
+  <dialog id="closeZipperModal" class="help-dialog zipper-modal" aria-labelledby="close-zipper-title">
+    <div class="modal-rule"></div>
+    <div class="modal-body">
+      <div id="zipperConfirmScene">
+        <p class="eyebrow">Seal this runner</p>
+        <h2 id="close-zipper-title">Close the zipper</h2>
+        <p>Once closed, you will need your recovery key to open this runner again. Type <strong>I confirm</strong> to seal it.</p>
+        <input id="zipperConfirmInput" type="text" autocomplete="off" placeholder="Type: I confirm" aria-label="Type I confirm to seal the runner">
+        <div class="modal-actions">
+          <button id="zipperConfirmSubmit" type="button" disabled>Seal it</button>
+          <button id="zipperConfirmCancel" class="quiet" type="button">Cancel</button>
+        </div>
+      </div>
+      <div id="zipperStageScene" class="vault-stage" hidden aria-hidden="true">
+        <div class="vault-lcd"><span id="vaultLcdText">&nbsp;</span></div>
+        <svg class="vault-door" viewBox="0 0 200 200" focusable="false">
+          <circle class="vault-plate" cx="100" cy="100" r="92"></circle>
+          <circle class="vault-ring" cx="100" cy="100" r="74"></circle>
+          <rect class="vault-bolt vault-bolt-top" x="92" y="4" width="16" height="16" rx="3"></rect>
+          <rect class="vault-bolt vault-bolt-bottom" x="92" y="180" width="16" height="16" rx="3"></rect>
+          <rect class="vault-bolt vault-bolt-left" x="4" y="92" width="16" height="16" rx="3"></rect>
+          <rect class="vault-bolt vault-bolt-right" x="180" y="92" width="16" height="16" rx="3"></rect>
+          <g class="vault-handle">
+            <rect x="97" y="40" width="6" height="48" rx="3"></rect>
+            <rect x="97" y="40" width="6" height="48" rx="3" transform="rotate(120 100 100)"></rect>
+            <rect x="97" y="40" width="6" height="48" rx="3" transform="rotate(240 100 100)"></rect>
+          </g>
+          <circle class="vault-hub" cx="100" cy="100" r="18"></circle>
+        </svg>
+      </div>
+      <div id="zipperStageActions" class="modal-actions" hidden>
+        <button id="closeZipperStage" type="button">Close</button>
+      </div>
+    </div>
+  </dialog>
+  <dialog id="helpPrompt" class="help-dialog help-prompt" aria-labelledby="help-prompt-title">
+    <div class="modal-rule"></div>
+    <div class="modal-body">
+      <p class="eyebrow" id="helpTopicName">Supabase field</p>
+      <h2 id="help-prompt-title">Do you need help?</h2>
+      <p>We can show where this value appears in Supabase and how to copy the correct one.</p>
+      <div class="modal-actions"><button id="acceptHelp" type="button">Yes, show me</button><button id="declineHelp" class="quiet" type="button">Not now</button></div>
+    </div>
+  </dialog>
+  <dialog id="helpDetail" class="help-dialog" aria-labelledby="help-detail-title">
+    <div class="modal-rule"></div>
+    <div class="modal-body">
+      <p class="eyebrow">Supabase field help</p>
+      <h2 id="help-detail-title">Find this value</h2>
+      <p id="help-detail-intro" class="modal-lead"></p>
+      <ol id="help-detail-steps" class="help-steps"></ol>
+      <div id="help-detail-note" class="help-note"></div>
+      <div class="modal-actions"><a id="help-detail-link" class="button-link" target="_blank" rel="noopener noreferrer">Open official Supabase guide</a><button id="closeHelpDetail" class="quiet" type="button">Close</button></div>
+    </div>
+  </dialog>
+  <dialog id="inspectionProgress" class="inspection-dialog connect-modal saas-connect" aria-labelledby="inspection-title">
+    <div class="modal-rule"></div>
+    <div class="modal-body">
+      <p class="saas-eyebrow">Private runner setup</p>
+      <h2 id="inspection-title">Set up your backup</h2>
+      <p class="saas-lead">Connect your Supabase project and choose where backup capsules are stored. Everything you enter stays inside this runner.</p>
+      <p class="field-help-hint">Double-click a field for help.</p>
+      <form id="sourceConnectionsForm" autocomplete="off">
+        <section class="saas-section">
+          <div class="saas-section-head"><span class="saas-step">1</span><h3>Connections</h3></div>
+          <div class="saas-mode-row">
+            <span class="saas-mode-label">Mode</span>
+            <div class="saas-mode-toggle" role="radiogroup" aria-label="Backup mode">
+              <label><input type="radio" name="backupMode" id="modeBackupOnly" value="backup-only"><span>Back up only</span></label>
+              <label><input type="radio" name="backupMode" id="modeBackupRestore" value="backup-restore" checked><span>Back up and restore</span></label>
+            </div>
+            <input id="capsuleOnly" type="checkbox" hidden aria-hidden="true" tabindex="-1">
+          </div>
+          <p id="capsuleOnlyNote" class="fine-print" hidden>Back up only: the capsule goes to your configured storage below. Restore manually with the CLI and this passkey.</p>
+          <p class="fine-print">Saved credentials are never sent back to this screen for display. Fields below are blank until you type a new or replacement value.</p>
+          <label class="mask-control saas-mask-control"><input id="maskValues" type="checkbox" checked><span>Mask values</span></label>
+          <div class="saas-columns">
+            <div class="saas-column">
+              <div class="saas-column-head"><strong>Source</strong><small>Read from</small></div>
+              <label class="saas-field"><span>Supabase URL</span><input id="sourceProjectRef" data-help="source-project-ref" type="text" autocomplete="off" placeholder="https://…supabase.co"></label>
+              <label class="saas-field"><span>Database password</span><input id="sourceDatabasePassword" data-help="source-database-password" type="password" autocomplete="new-password" placeholder="Password"></label>
+              <label class="saas-field"><span>API key</span><input id="sourceServiceRoleKey" data-help="source-key" type="password" autocomplete="new-password" placeholder="sb_secret_…"></label>
+              <label class="saas-field"><span>Access token (PAT)</span><input id="sourceAccessToken" data-help="source-token" type="password" autocomplete="new-password" placeholder="sbp_…"></label>
+              <label class="saas-field"><span>Refresh token (OAuth)</span><input id="sourceRefreshToken" data-help="source-refresh-token" type="password" autocomplete="new-password" placeholder="sbr_… or OAuth refresh token"></label>
+              <div class="saas-field oauth-connect-box"><button id="startSupabaseOAuth" type="button" class="secondary oauth-btn">Connect with Supabase OAuth</button></div>
+            </div>
+            <div class="saas-column dest-cell" id="destinationColumn">
+              <div class="saas-column-head"><strong>Destination</strong><small>Contingency Supabase project</small></div>
+              <label class="saas-field"><span>Supabase URL</span><input id="targetRef" class="dest-cell" data-help="target-ref" type="text" autocomplete="off" placeholder="https://…supabase.co"></label>
+              <label class="saas-field"><span>Database password</span><input id="targetDatabasePassword" class="dest-cell" data-help="target-database-password" type="password" autocomplete="new-password" placeholder="Password"></label>
+              <label class="saas-field"><span>API key</span><input id="targetServiceRoleKey" class="dest-cell" data-help="target-key" type="password" autocomplete="new-password" placeholder="sb_secret_…"></label>
+              <div class="saas-field saas-field-na dest-cell" aria-hidden="true"><span>Access token</span><div class="grid-na">Not required</div></div>
+            </div>
+          </div>
+        </section>
+
+        <section class="saas-section">
+          <div class="saas-section-head"><span class="saas-step">2</span><h3>Capsule security</h3></div>
+          <p class="saas-section-note">This passkey encrypts the capsule. PortaBase.dev never sees it. If it is lost, the capsule cannot be recovered.</p>
+          <div class="passkey-row">
+            <label><span>Passkey</span><input id="capsulePassphrase" data-help="capsule-passphrase" type="password" autocomplete="new-password" minlength="16" placeholder="16+ chars, letter, number, symbol"></label>
+            <button id="togglePassphraseVisibility" type="button" class="secondary passkey-copy-btn" aria-label="Show passkey" aria-pressed="false" title="Show passkey">👁</button>
+            <button id="copyPassphrase" type="button" class="secondary passkey-copy-btn" aria-label="Copy passkey to clipboard" title="Copy passkey">⧉</button>
+            <button id="generatePassphrase" type="button" class="secondary">Generate passkey</button>
+          </div>
+          <div id="securityPacketPrompt" class="security-packet-prompt" hidden>
+            <p><strong>Save your security packet now.</strong> This is the only copy. Portabase never stores this passkey, and it is not saved anywhere in your browser — if this file is lost, the capsule cannot be recovered.</p>
+            <button id="downloadSecurityPacket" type="button" class="secondary">Download security packet</button>
+          </div>
+        </section>
+
+        <section class="saas-section" id="capsuleDestination">
+          <div class="saas-section-head"><span class="saas-step">3</span><h3>Backup storage</h3></div>
+          <p class="saas-section-note">Choose where backup capsules are stored.</p>
+          <div class="saas-provider-row">
+            <button type="button" class="secondary dest-config-btn saas-provider-btn" data-dest="S3">S3</button>
+            <button type="button" class="secondary dest-config-btn saas-provider-btn" data-dest="Dropbox">Dropbox</button>
+          </div>
+          <span id="destConfigMessage" role="status" class="fine-print"></span>
+          <details class="saas-advanced">
+            <summary>Advanced connectivity</summary>
+            <button type="button" class="secondary dest-config-btn" data-dest="Tailscale Tunnel">Configure Tailscale Tunnel</button>
+          </details>
+        </section>
+      </form>
+
+      <p id="inspectionStatus" class="inspection-status" aria-live="polite" hidden></p>
+      <div class="probe-graphic-row">
+      <div class="probe-graphic three-node" aria-hidden="true">
+        <div class="probe-node supabase-node"><i></i><strong>Source Supabase</strong><small>Read from</small></div>
+        <div class="probe-exchange">
+          <div class="probe-route outbound"><span>Request</span><i></i></div>
+          <div class="probe-route inbound"><span>Response</span><i></i></div>
+        </div>
+        <div class="probe-node runner-node"><span class="runner-mark"><i></i><i></i><i></i></span><strong>PortaBase runner</strong></div>
+        <div id="targetExchange" class="probe-exchange target-exchange" hidden>
+          <div class="probe-route outbound"><span>Request</span><i></i></div>
+          <div class="probe-route inbound"><span>Response</span><i></i></div>
+        </div>
+        <div id="targetNode" class="probe-node supabase-node target-node" hidden><i></i><strong>Target Supabase</strong><small>Restore to — not yet validated</small></div>
+      </div>
+      <button id="saveSourceConnections" form="sourceConnectionsForm" type="submit" class="check-connections-btn">Check connections</button>
+      </div>
+      <span id="formConnectionMessage" role="status"></span>
+      <ol class="probe-stages four-step" aria-label="Connection progress">
+        <li id="probeUrl"><span>1</span><div><strong>URL</strong><small>Waiting</small></div></li>
+        <li id="probeAccess"><span>2</span><div><strong>Project</strong><small>Waiting</small></div></li>
+        <li id="probeDatabase"><span>3</span><div><strong>Database</strong><small>Waiting</small></div></li>
+        <li id="probeApiGroup" class="probe-api-group">
+          <span>4</span>
+          <div>
+            <strong>API</strong><small>Waiting</small>
+            <div class="probe-api-sub">
+              <div id="probeStorage" class="probe-api-item"><small>Storage: Waiting</small></div>
+              <div id="probeFunctions" class="probe-api-item"><small>Edge Functions: Waiting</small></div>
+            </div>
+          </div>
+        </li>
+      </ol>
+      <div id="probeSchemaProgress" class="schema-progress" hidden>
+        <div class="schema-progress-heading"><strong>Cataloging database schemas</strong><span id="probeSchemaCount">0 schemas</span></div>
+        <div id="probeSchemaMeter" class="schema-meter" role="progressbar" aria-label="Database schema catalog progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i id="probeSchemaBar"></i></div>
+        <ol id="probeSchemaList" aria-live="polite"></ol>
+      </div>
+      <div class="modal-actions inspection-actions">
+        <button id="viewInventory" type="button" hidden>View inventory</button>
+        <button id="closeInspection" class="quiet" type="button" hidden>Close</button>
+        <button id="cancelInspection" class="quiet" type="button">Cancel</button>
+      </div>
+    </div>
+  </dialog>
+</body>
+</html>

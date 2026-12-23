@@ -1,0 +1,20 @@
+name: Verify Nitro Enclave Runner & CLI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-and-docker-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm test
+      - name: Build Nitro Enclave Docker image (reproducibility check)
+        run: docker build -f cloud/nitro/enclave/Dockerfile -t pb-nitro-copier:ci .

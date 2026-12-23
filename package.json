@@ -1,0 +1,44 @@
+{
+  "name": "standbyaccount",
+  "version": "0.8.0",
+  "private": false,
+  "publishConfig": {
+    "access": "public"
+  },
+  "type": "module",
+  "description": "Open-source StandbyAccount CLI and attestable AWS Nitro Enclave runner for Supabase disaster recovery.",
+  "homepage": "https://standbyaccount.com",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/DataAutomation-ai/standbyaccount-cli.git"
+  },
+  "bugs": {
+    "url": "https://github.com/DataAutomation-ai/standbyaccount-cli/issues",
+    "email": "support@standbyaccount.com"
+  },
+  "license": "MIT",
+  "author": {
+    "name": "DataAutomation.ai, LLC",
+    "email": "support@standbyaccount.com"
+  },
+  "bin": {
+    "standbyaccount": "utility/portabase.mjs",
+    "portabase": "utility/portabase.mjs"
+  },
+  "scripts": {
+    "standbyaccount": "node utility/portabase.mjs",
+    "test": "node --test tests/nitro-envelope.test.mjs tests/nitro-kms-policy.test.mjs tests/nitro-libs.test.mjs tests/nitro-real-document.test.mjs tests/nitro-runtime.test.mjs"
+  },
+  "dependencies": {
+    "@aws-sdk/client-cloudwatch-logs": "^3.1102.0",
+    "@aws-sdk/client-ec2": "^3.1193.0",
+    "@aws-sdk/client-kms": "^3.1193.0",
+    "@aws-sdk/client-s3": "^3.1193.0",
+    "pg": "^8.23.1",
+    "supabase": "2.109.1",
+    "tar": "7.5.20"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

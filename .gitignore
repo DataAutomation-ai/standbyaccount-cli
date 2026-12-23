@@ -1,0 +1,7 @@
+node_modules/
+cloud/nitro/enclave/nsm-helper/target/
+*.eif
+*.tfstate*
+*.tfvars
+.env
+.env.*
