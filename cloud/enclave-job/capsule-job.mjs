@@ -283,10 +283,11 @@ export async function makeCapsule({
       verifiedContents = await verifyCapsuleContents(built.path, opened);
     } catch { /* older/minimal synthetic capsules in legacy unit tests may omit optional indices */ }
 
-    // Optional (default ON for Create Capsule Only): in-enclave ephemeral Postgres 17 restore drill.
-    let drillResult = null;
-    if (restoreDrill === true && opened?.byName?.has('database/backup.sql.gz')) {
-      onPhase('capsule_restore_drill');
+    // Pre-package Postgres 17 Restore Drill result (already validated inside buildCapsule before zip/upload).
+    // Fallback only if a custom build() callback did not run it yet.
+    let drillResult = built.restoreDrill || built.manifest?.validation?.restoreDrill || null;
+    if (!drillResult && restoreDrill === true && opened?.byName?.has('database/backup.sql.gz')) {
+      onPhase('capsule_pg_validate');
       drillGzPath = `${built.path}.drill.sql.gz`;
       await extractCapsuleSqlGz(built.path, opened, drillGzPath);
       drillResult = await runRestoreDrill({

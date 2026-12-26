@@ -1384,7 +1384,8 @@ export async function runEnclaveJob({ env, getDefaultToken, getAttestationToken,
         build: () => capsule.build({ source: { dbUrl: copy.source.dbUrl, ref: job.expectRefs.source, storageUrl: copy.source.storageUrl, storageKey: copy.source.storageKey },
           token: sourceToken, stageDir: env.PB_STAGE_DIR || DEFAULT_STAGE_DIR, cli: env.PB_SUPABASE_CLI || 'supabase', onPhase,
           options: { excludeTables: copy.excludeTables, excludeTableData: copy.excludeTableData, dumpMode: copy.dumpMode, excludeBuckets: copy.excludeBuckets,
-            excludeObjects: copy.excludeObjects, copiers: copy.copiers, runId: jobId, onObject: storageSampler.onObject } }) }); }
+            excludeObjects: copy.excludeObjects, copiers: copy.copiers, runId: jobId, onObject: storageSampler.onObject,
+            restoreDrill: job.restoreDrill === true, sourceTableCounts, note } }) }); }
       catch (error) { throw job.mode === 'scheduled-copy' ? scheduledUploadError(error, job.capsuleStorage.provider) : error; }
       finally { storageSampler.stop(); }
       note(`capsule step took ${Math.round((Date.now() - started) / 1000)} s`);

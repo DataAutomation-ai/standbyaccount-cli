@@ -134,51 +134,66 @@ test('makeCapsule produces full zero-knowledge Grand Hash Receipt & Validation B
     const ref = 'abcdefghijklmnopqrst';
     const sentAt = '2026-12-26T17:00:00.000Z';
 
-    // Build + encrypt + upload + read-back + master-key verify + mock enclave PG17 drill
+    // Build + validate PG dump BEFORE packaging + zip + encrypt + upload + read-back + master-key verify
     const storedBlobs = new Map();
+    const events = [];
+    const phases = [];
+    let drillCalls = 0;
+    const sourceTableCounts = [{ schema: 'public', table: 'users', rows: 42 }];
+    const mockDrill = async ({ sourceTableCounts: counts }) => {
+      drillCalls += 1;
+      events.push('runRestoreDrill');
+      const dbHash = computeDatabaseGrandHash(counts);
+      return {
+        status: 'passed',
+        reason: null,
+        equal: true,
+        tables: dbHash.tables,
+        rows: dbHash.rows,
+        bytes: 120,
+        durationMs: 1450,
+        sourceHash: dbHash.grandHash,
+        restoredHash: dbHash.grandHash,
+        skippedExtensions: [],
+      };
+    };
+    const onPhase = p => { phases.push(p); events.push(`phase:${p}`); };
     const makeOpts = {
       storage: { provider: 'standby-s3', auth: {} },
       password,
       masterKey,
       masterKeyId,
       restoreDrill: true,
-      sourceTableCounts: [{ schema: 'public', table: 'users', rows: 42 }],
+      sourceTableCounts,
       stageDir: dir,
       jobId: 'cp-testbol1234',
       route: 'vault-only',
       pcr0: 'a'.repeat(96),
+      onPhase,
       upload: async ({ file, name }) => {
+        events.push('upload');
         const bytes = await (await import('node:fs/promises')).readFile(file);
         storedBlobs.set(name, bytes);
         return { provider: 'standby-s3', ref: { key: name }, bytes: bytes.length };
       },
       download: async ({ ref: r }) => Readable.from([storedBlobs.get(r.key)]),
-      runRestoreDrill: async ({ sourceTableCounts }) => {
-        const dbHash = computeDatabaseGrandHash(sourceTableCounts);
-        return {
-          status: 'passed',
-          reason: null,
-          equal: true,
-          tables: dbHash.tables,
-          rows: dbHash.rows,
-          bytes: 120,
-          durationMs: 1450,
-          sourceHash: dbHash.grandHash,
-          restoredHash: dbHash.grandHash,
-          skippedExtensions: [],
-        };
-      },
+      runRestoreDrill: mockDrill,
       build: () => buildCapsule({
         source: { dbUrl: 'postgres://unused', ref },
         stageDir: dir,
         now: new Date(sentAt),
+        onPhase,
+        options: { restoreDrill: true, sourceTableCounts },
         deps: {
           dumpDatabase: async (_url, out) => {
+            events.push('dumpDatabase');
             out.write('CREATE TABLE public.users (id int);\nINSERT INTO public.users VALUES (1);\n');
             out.end();
             return { tables: 1 };
           },
+          runRestoreDrill: mockDrill,
           stageStorage: async ({ storageDir }) => {
+            events.push('stageStorage');
             await mkdir(join(storageDir, 'avatars'), { recursive: true });
             await writeFile(join(storageDir, 'avatars', 'a.png'), Buffer.from('png-bytes-12345'));
             return {
@@ -204,6 +219,16 @@ test('makeCapsule produces full zero-knowledge Grand Hash Receipt & Validation B
     };
 
     const made = await makeCapsule(makeOpts);
+    assert.equal(drillCalls, 1, 'PG restore drill must run once inside buildCapsule, not duplicated post-upload');
+    assert.equal(made.opened.manifest.validation.restoreDrill.status, 'passed');
+    assert.deepEqual(
+      phases,
+      ['capsule_dump', 'capsule_pg_validate', 'capsule_storage', 'capsule_functions', 'capsule_zip', 'capsule_check', 'capsule_encrypt', 'capsule_upload', 'capsule_verify']
+    );
+    assert.ok(events.indexOf('dumpDatabase') < events.indexOf('runRestoreDrill'), 'PG dump must finish before PG validation');
+    assert.ok(events.indexOf('runRestoreDrill') < events.indexOf('stageStorage'), 'PG validation must finish before staging storage');
+    assert.ok(events.indexOf('runRestoreDrill') < events.indexOf('phase:capsule_zip'), 'PG validation must finish before zip packaging');
+    assert.ok(events.indexOf('runRestoreDrill') < events.indexOf('upload'), 'PG validation must finish before upload');
     assert.equal(made.public.verified, true);
     assert.equal(made.public.masterKeyVerified, true);
     const bol = made.public.billOfLading;
@@ -284,6 +309,75 @@ test('makeCapsule produces full zero-knowledge Grand Hash Receipt & Validation B
 
     await cap2.cleanup();
     await made.local.cleanup();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('pre-package PG validation fails closed BEFORE storage staging, zip packaging, or uploading a single byte', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'pb-pg-fail-prepkg-'));
+  try {
+    let stageStorageCalled = false;
+    let uploadCalled = false;
+    const phases = [];
+    const onPhase = p => phases.push(p);
+
+    await assert.rejects(
+      () => makeCapsule({
+        storage: { provider: 'standby-s3', auth: {} },
+        password: 'super-secret-capsule-passphrase-2026',
+        restoreDrill: true,
+        stageDir: dir,
+        jobId: 'cp-testfailprepkg',
+        route: 'vault-only',
+        onPhase,
+        upload: async () => { uploadCalled = true; throw new Error('must never upload'); },
+        download: async () => { throw new Error('must never download'); },
+        build: () => buildCapsule({
+          source: { dbUrl: 'postgres://unused', ref: 'abcdefghijklmnopqrst' },
+          stageDir: dir,
+          onPhase,
+          options: { restoreDrill: true },
+          deps: {
+            dumpDatabase: async (_url, out) => {
+              out.write('BROKEN SQL SYNTAX ;;;;\n');
+              out.end();
+              return { tables: 0 };
+            },
+            runRestoreDrill: async () => ({
+              status: 'failed',
+              reason: 'pg_drill_failed',
+              equal: false,
+              tables: 0,
+              rows: 0,
+              bytes: 23,
+              durationMs: 120,
+              sourceHash: null,
+              restoredHash: null,
+              skippedExtensions: [],
+            }),
+            stageStorage: async () => { stageStorageCalled = true; throw new Error('must never stage storage'); },
+          },
+          storage: {},
+        }),
+      }),
+      err => err?.code === 'capsule_restore_drill_failed'
+    );
+
+    assert.deepEqual(phases, ['capsule_dump', 'capsule_pg_validate']);
+    assert.equal(stageStorageCalled, false);
+    assert.equal(uploadCalled, false);
+
+    // Progress UI (in monorepo) displays PG validation phase cleanly
+    try {
+      const { progressRows } = await import('../src/lib/copy-progress.js');
+      const rows = progressRows({ phase: 'capsule_pg_validate' });
+      assert.equal(rows.find(r => r.label === 'Database')?.text, 'Validating PG dump…');
+      assert.equal(rows.find(r => r.label === 'Objects')?.text, 'Not started');
+      assert.equal(rows.find(r => r.label === 'Capsule')?.text, 'Not started');
+    } catch (e) {
+      if (e?.code !== 'ERR_MODULE_NOT_FOUND') throw e;
+    }
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

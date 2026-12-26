@@ -24,6 +24,7 @@ import { Transform } from 'node:stream';
 import { createGunzip, createGzip } from 'node:zlib';
 import { createZipWriter, openZipEntry, readZipEntryBuffer, readZipIndex, safeEntryName } from './capsule-zip.mjs';
 import { computeFunctionsGrandHash, computeStorageGrandHash } from '../enclave-job/validation-receipt.mjs';
+import { runEnclavePgRestoreDrill } from '../enclave-job/pg-restore-drill.mjs';
 
 export const CAPSULE_FORMAT = 'portabase-capsule';
 export const CAPSULE_VERSION = 1;
@@ -243,6 +244,23 @@ export async function buildCapsule({ source, storage = null, functions = null, s
     await piping;
     const sql = sqlTap.result();
 
+    // 1b. Pre-package Postgres 17 dump validation (owner directive 2026-12-26):
+    // Validate the SQL dump inside an ephemeral in-enclave Postgres 17 instance BEFORE
+    // packaging it into the capsule zip or uploading a single byte. Fails closed on error.
+    let restoreDrill = null;
+    if (options.restoreDrill === true) {
+      step('capsule_pg_validate');
+      const drillRunner = deps?.runRestoreDrill || runEnclavePgRestoreDrill;
+      restoreDrill = await drillRunner({
+        sqlGzPath: gzPath,
+        sqlBytes: sql.bytes,
+        sourceTableCounts: options.sourceTableCounts || null,
+        stageDir,
+        note: options.note || (() => {}),
+      });
+      if (restoreDrill?.status === 'failed') fail('capsule_restore_drill_failed');
+    }
+
     // 2. Storage: the copy engine's own staging (every file downloaded and md5'd, index.json written).
     step('capsule_storage');
     let index = { schemaVersion: 1, buckets: [], objects: [] };
@@ -358,6 +376,7 @@ export async function buildCapsule({ source, storage = null, functions = null, s
     const validation = {
       sqlSha256: sql.sha256,
       sqlBytes: sql.bytes,
+      ...(restoreDrill ? { restoreDrill } : {}),
       functions: fnValidation,
       storage: storageValidation,
     };
@@ -366,7 +385,7 @@ export async function buildCapsule({ source, storage = null, functions = null, s
     const closed = await zip.close();
     // The staged pieces are no longer needed: only the zip stays until the upload and the check are done.
     await Promise.all([rm(gzPath, { force: true }), rm(storageDir, { recursive: true, force: true }), rm(fnDir, { recursive: true, force: true })]);
-    return { path: zipPath, name, bytes: closed.bytes, sha256: closed.sha256, entries: closed.entries, manifest, lineage, cleanup };
+    return { path: zipPath, name, bytes: closed.bytes, sha256: closed.sha256, entries: closed.entries, manifest, lineage, ...(restoreDrill ? { restoreDrill } : {}), cleanup };
   } catch (error) { await cleanup(); throw error; }
 }
 
