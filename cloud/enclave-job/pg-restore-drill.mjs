@@ -91,6 +91,12 @@ BEGIN
       AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast', 'pg_temp_1')
       AND n.nspname NOT LIKE 'pg_temp_%'
       AND n.nspname NOT LIKE 'pg_toast_temp_%'
+      AND NOT EXISTS (
+        SELECT 1 FROM pg_depend d
+        WHERE d.classid = 'pg_class'::regclass
+          AND d.objid = c.oid
+          AND d.deptype = 'e'
+      )
     ORDER BY 1, 2
   LOOP
     EXECUTE format('SELECT count(*) FROM %I.%I', rec.s, rec.t) INTO cnt;
