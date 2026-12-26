@@ -10,6 +10,7 @@
  * Imports only the list of sign-in reads, so the site's status endpoint and the page can use it too.
  */
 import { PREFLIGHT_READS, PREFLIGHT_STEPS } from './signin-preflight.mjs';
+import { sanitizeCapacityMetrics, sanitizeParamAdjustments } from './dest-params.mjs';
 
 /** The tests, in the order they run. */
 export const EARLY_TESTS = Object.freeze([
@@ -17,6 +18,8 @@ export const EARLY_TESTS = Object.freeze([
   { id: 'source_signin', label: 'Source project: Supabase lets the runner in' },
   { id: 'target_signin', label: 'Destination project: Supabase lets the runner in' },
   { id: 'destination', label: 'Destination checked: empty, or what it holds is shown to you first' },
+  { id: 'dest_capacity', label: 'Destination storage & disk capacity: enough room for your database and Storage files' },
+  { id: 'dest_params', label: 'Destination Postgres parameters: transaction memory & timeouts checked and tuned if required' },
   { id: 'vector', label: 'Supabase Vector: vector data in the source, pgvector turned on in the destination' },
   { id: 'extensions', label: 'Extension Match: the destination has the source’s extensions turned on (recommended: always the same)' },
   // Storage capsules (owner 2026-11-24): the customer's cloud storage accepts the sign-in or keys, before anything is written.
@@ -65,6 +68,10 @@ export function publicTest(t) {
     // Extension Match: which extensions to turn on (extension names, never customer data), at most 20.
     ...(t.id === 'extensions' && Array.isArray(t.names) && t.names.length && t.names.length <= 20 && t.names.every(n => typeof n === 'string' && /^[a-z0-9_-]{1,63}$/.test(n))
       ? { names: [...t.names] } : {}),
+    // Destination storage & disk capacity metrics (numbers and plan word only, never customer data).
+    ...(t.id === 'dest_capacity' && sanitizeCapacityMetrics(t.capacity) ? { capacity: sanitizeCapacityMetrics(t.capacity) } : {}),
+    // Destination Postgres parameter adjustments (fixed parameter names & numbers only, never customer data).
+    ...(t.id === 'dest_params' && sanitizeParamAdjustments(t.params) ? { params: sanitizeParamAdjustments(t.params) } : {}),
   };
 }
 
@@ -82,7 +89,7 @@ export function publicEarlyTests(value) {
   const laterSeen = id => order.slice(order.indexOf(id) + 1).some(later => byId.has(later));
   return EARLY_TESTS.map(({ id }) => byId.get(id) || { id, status: LATE_TESTS.has(id) && laterSeen(id) ? 'skipped' : 'pending' });
 }
-const LATE_TESTS = new Set(['vector', 'extensions', 'storage']);
+const LATE_TESTS = new Set(['dest_capacity', 'dest_params', 'vector', 'extensions', 'storage']);
 
 /**
  * Extension Match (owner 2026-11-24: "destination should always match source for activated extensions"; an extension that is empty

@@ -90,6 +90,10 @@ export function parseOAuthClient(value) {
 export function parseVaultDestination(entry) {
   if (!isObject(entry) || typeof entry.provider !== 'string') fail('invalid_vault_destination');
   const provider = entry.provider;
+  if (provider === 'standby-s3') {
+    onlyKeys(entry, ['provider'], 'invalid_vault_destination');
+    return { provider: 'standby-s3' };
+  }
   if (RUNNER_OAUTH_STORAGE_PROVIDERS.includes(provider)) {
     onlyKeys(entry, ['provider', 'code', 'codeVerifier', 'redirectUri', 'folder'], 'invalid_vault_destination');
     if (typeof entry.code !== 'string' || !CODE_RE.test(entry.code)) fail('invalid_vault_destination');

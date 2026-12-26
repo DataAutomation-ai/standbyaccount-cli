@@ -771,8 +771,9 @@ export async function restoreDatabase(dbUrl, backupPath, { transaction = 'single
     diagnostics.onLine(line);
   };
   try {
+    // Pooler drops PGOPTIONS; set session timeouts inside the restore transaction so large loads / index builds never time out.
     await runQuiet(psqlCommand(), ['--no-psqlrc', '--quiet', ...(transaction === 'single' ? ['--single-transaction'] : []),
-      ...PSQL_ERRORS, ...files, ...markArgs],
+      ...PSQL_ERRORS, '--command', 'SET statement_timeout = 0; SET lock_timeout = 0;', ...files, ...markArgs],
     { env: pgEnv(dbUrl), stderrProbe: { pattern: LOCK_EXHAUSTED, code: 'restore_lock_exhausted' }, stderrCounter: ownerSkips,
       onStderrLine, stdin: input });
   } catch (error) { throw Object.assign(error, { diagnostic: diagnostics.first }); }

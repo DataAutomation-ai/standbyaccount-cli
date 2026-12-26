@@ -28,7 +28,7 @@ export const BUNDLE_VERSIONS = Object.freeze([1, 2]);
 export const SCHEDULED_CAPSULE_ROUTE = 'vault-to-supabase';
 /** Both capsule schedules: capsule then destination, and capsule only (no destination project at all). */
 export const SCHEDULED_CAPSULE_ROUTES = Object.freeze([SCHEDULED_CAPSULE_ROUTE, 'vault-only']);
-export const SCHEDULED_CAPSULE_STORAGE = Object.freeze(['dropbox', 'google-drive', 's3', 'r2']);
+export const SCHEDULED_CAPSULE_STORAGE = Object.freeze(['standby-s3', 'dropbox', 'google-drive', 's3', 'r2']);
 const fail = code => { throw Object.assign(new Error(code), { code }); };
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const onlyKeys = (value, keys, code) => { if (Object.keys(value).some(k => !keys.includes(k))) fail(code); };
@@ -89,6 +89,10 @@ export function parseCapsuleContent(c) {
   if (typeof c.password !== 'string' || c.password.length < CAPSULE_PASSPHRASE_MIN_LENGTH || c.password.length > 1024) fail('schedule_bundle_invalid');
   const v = c.vault;
   if (!isObject(v) || !SCHEDULED_CAPSULE_STORAGE.includes(v.provider)) fail('schedule_bundle_invalid');
+  if (v.provider === 'standby-s3') {
+    onlyKeys(v, ['provider'], 'schedule_bundle_invalid');
+    return { route: c.route, password: c.password, vault: { provider: 'standby-s3' } };
+  }
   if (v.provider === 'dropbox') {
     onlyKeys(v, ['provider', 'refreshToken'], 'schedule_bundle_invalid');
     if (!DBX_REFRESH_RE.test(v.refreshToken || '')) fail('schedule_bundle_invalid');

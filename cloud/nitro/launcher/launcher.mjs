@@ -9,6 +9,15 @@ import { RunInstancesCommand, TerminateInstancesCommand, DescribeInstancesComman
 import { sealJobEnvelope } from '../lib/job-envelope.mjs';
 import { hostsFromUrls } from '../lib/allowlist.mjs';
 import { readJobCloudWatchLogs } from '../lib/cloudwatch-sink.mjs';
+import {
+  ACCOUNT_HASH_RE,
+  MANAGED_VAULT_MAX_BYTES,
+  assertAccountVaultKey,
+  deleteManagedVaultCapsule,
+  enforceManagedVaultQuota,
+  listManagedVaultCapsules,
+  presignManagedVaultGetUrl,
+} from '../lib/managed-vault.mjs';
 import { deleteNitroBundleObject, kmsRegionFromArn } from '../lib/schedule-store.mjs';
 import { nitroBindingNonce, parseAttestationDocument, parseNitroUserData, verifyNitroAttestation } from '../../../src/lib/nitro-attestation.js';
 import { validateDeleteBundle, validateJobRef, validateLaunch } from './validate.mjs';
@@ -27,7 +36,7 @@ async function findJobInstances(ec2, jobId) {
   return (out?.Reservations || []).flatMap(reservation => reservation.Instances || []);
 }
 
-export function createLauncher({ config, ec2ForRegion, kmsForRegion, s3ForRegion = null, cwForRegion = null, log = () => {}, now = () => Date.now() } = {}) {
+export function createLauncher({ config, ec2ForRegion, kmsForRegion, s3ForRegion = null, cwForRegion = null, getCredentials = null, log = () => {}, now = () => Date.now() } = {}) {
   if (!config || typeof ec2ForRegion !== 'function' || typeof kmsForRegion !== 'function') throw fail('launcher_misconfigured', 500);
 
   async function launch(body) {
@@ -41,6 +50,10 @@ export function createLauncher({ config, ec2ForRegion, kmsForRegion, s3ForRegion
       const storeRegion = kmsRegionFromArn(store.kmsKey) || config.scheduleRegion || 'us-east-1';
       bundleHosts.push(`kms.${storeRegion}.amazonaws.com`, `s3.${storeRegion}.amazonaws.com`);
       if (store.bucket) bundleHosts.push(`${store.bucket}.s3.${storeRegion}.amazonaws.com`);
+    }
+    if (secret?.options?.managedVault?.bucket) {
+      const vr = secret.options.managedVault.region || plan.region;
+      bundleHosts.push(`s3.${vr}.amazonaws.com`, `${secret.options.managedVault.bucket}.s3.${vr}.amazonaws.com`);
     }
     const allowlistHosts = [...new Set([...hostsFromUrls([secret?.callbackUrl, secret?.options?.handoff?.relayUrl]), ...bundleHosts])];
     const parentConfig = buildParentConfig({ config, plan, envelope, allowlistHosts, expiresAtEpochSeconds: Math.floor(now() / 1000) + plan.maxRunSeconds + 1800 });
@@ -170,5 +183,48 @@ export function createLauncher({ config, ec2ForRegion, kmsForRegion, s3ForRegion
     return last || { status: 'pending', provider: 'aws_nitro', vmName: nitroName(jobId), region: regions[0] || null, rows: [], workloadLogCount: 0, humanAccessCount: 0, vmCreatedAt: null, vmDeletedAt: null };
   }
 
-  return Object.freeze({ launch, delete: remove, status, janitor, result, deleteBundle, logs });
+  async function vaultList(body) {
+    if (typeof s3ForRegion !== 'function') throw fail('vault_store_unconfigured', 503);
+    const accountHash = String(body?.accountHash || '');
+    if (!ACCOUNT_HASH_RE.test(accountHash)) throw fail('invalid_account_hash', 400);
+    return listManagedVaultCapsules({ s3ForRegion, vaultBucketByRegion: config.vaultBucketByRegion, accountHash, nowMs: now() });
+  }
+
+  async function vaultPresign(body) {
+    const accountHash = String(body?.accountHash || '');
+    const region = String(body?.region || '');
+    const key = String(body?.key || '');
+    if (!config.regions.includes(region) || !config.vaultBucketByRegion?.[region]) throw fail('region_not_enabled', 400);
+    const { filename } = assertAccountVaultKey(accountHash, key);
+    const credentials = typeof getCredentials === 'function' ? await getCredentials(region) : null;
+    if (!credentials?.accessKeyId) throw fail('presign_credentials_unavailable', 503);
+    return presignManagedVaultGetUrl({
+      region,
+      bucket: config.vaultBucketByRegion[region],
+      key,
+      credentials,
+      filename,
+      expiresSeconds: 300,
+      now: new Date(now()),
+    });
+  }
+
+  async function vaultDelete(body) {
+    if (typeof s3ForRegion !== 'function') throw fail('vault_store_unconfigured', 503);
+    const accountHash = String(body?.accountHash || '');
+    const region = String(body?.region || '');
+    const key = String(body?.key || '');
+    if (!config.regions.includes(region) || !config.vaultBucketByRegion?.[region]) throw fail('region_not_enabled', 400);
+    return deleteManagedVaultCapsule({ s3: s3ForRegion(region), bucket: config.vaultBucketByRegion[region], accountHash, key });
+  }
+
+  async function vaultEnforce(body) {
+    if (typeof s3ForRegion !== 'function') throw fail('vault_store_unconfigured', 503);
+    const accountHash = String(body?.accountHash || '');
+    if (!ACCOUNT_HASH_RE.test(accountHash)) throw fail('invalid_account_hash', 400);
+    const maxBytes = Number.isSafeInteger(body?.maxBytes) && body.maxBytes > 0 ? Math.min(body.maxBytes, MANAGED_VAULT_MAX_BYTES) : MANAGED_VAULT_MAX_BYTES;
+    return enforceManagedVaultQuota({ s3ForRegion, vaultBucketByRegion: config.vaultBucketByRegion, accountHash, maxBytes, nowMs: now() });
+  }
+
+  return Object.freeze({ launch, delete: remove, status, janitor, result, deleteBundle, logs, vaultList, vaultPresign, vaultDelete, vaultEnforce });
 }

@@ -39,6 +39,15 @@ resource "aws_iam_role_policy" "parent" {
         ]
       },
       {
+        Sid      = "EncryptedManagedCapsuleVaults"
+        Effect   = "Allow"
+        Action   = ["s3:GetObject", "s3:PutObject", "s3:ListBucket"]
+        Resource = [
+          "arn:aws:s3:::pb-nitro-vaults-${var.account_id}-*",
+          "arn:aws:s3:::pb-nitro-vaults-${var.account_id}-*/vaults/*",
+        ]
+      },
+      {
         Sid      = "OwnLogs"
         Effect   = "Allow"
         Action   = ["logs:CreateLogGroup", "logs:CreateLogStream", "logs:PutLogEvents"]
@@ -77,7 +86,7 @@ resource "aws_iam_role_policy" "launcher" {
         Condition = {
           StringEquals = {
             "aws:RequestTag/pb:nitro" = "true"
-            "ec2:InstanceType"        = ["m6i.2xlarge", "r6i.2xlarge"]
+            "ec2:InstanceType"        = ["m6a.xlarge", "m6i.xlarge", "m6a.2xlarge", "m6i.2xlarge", "r6i.2xlarge"]
           }
         }
       },
@@ -141,6 +150,15 @@ resource "aws_iam_role_policy" "launcher" {
         Effect   = "Allow"
         Action   = ["s3:DeleteObject"]
         Resource = "${aws_s3_bucket.schedules.arn}/schedules/*"
+      },
+      {
+        Sid      = "ManageEncryptedCapsuleVaults"
+        Effect   = "Allow"
+        Action   = ["s3:ListBucket", "s3:GetObject", "s3:DeleteObject"]
+        Resource = [
+          "arn:aws:s3:::pb-nitro-vaults-${var.account_id}-*",
+          "arn:aws:s3:::pb-nitro-vaults-${var.account_id}-*/vaults/*",
+        ]
       },
       {
         Sid      = "OwnLogs"

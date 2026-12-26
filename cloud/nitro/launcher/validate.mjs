@@ -49,7 +49,7 @@ export function configFromEnv(env = process.env) {
   const agentBundle = String(env.PB_NITRO_AGENT_BUNDLE_KEY || 'agent/pb-nitro-parent.tgz');
   const agentBundleSha256 = String(env.PB_NITRO_AGENT_BUNDLE_SHA256 || '').toLowerCase();
   if (!/^[a-f0-9]{64}$/.test(agentBundleSha256)) configError('PB_NITRO_AGENT_BUNDLE_SHA256');
-  const allowedInstanceTypes = csv(env.PB_NITRO_ALLOWED_INSTANCE_TYPES || 'm6i.2xlarge,r6i.2xlarge');
+  const allowedInstanceTypes = csv(env.PB_NITRO_ALLOWED_INSTANCE_TYPES || 'm6a.xlarge,m6i.xlarge,m6a.2xlarge,m6i.2xlarge,r6i.2xlarge');
   if (!allowedInstanceTypes.length || !allowedInstanceTypes.every(type => INSTANCE_TYPE_RE.test(type))) configError('PB_NITRO_ALLOWED_INSTANCE_TYPES');
   const maxRunSecondsMax = Number(env.PB_NITRO_MAX_RUN_SECONDS_MAX || 5400);
   if (!Number.isSafeInteger(maxRunSecondsMax) || maxRunSecondsMax < 600 || maxRunSecondsMax > 86400) configError('PB_NITRO_MAX_RUN_SECONDS_MAX');
@@ -57,8 +57,12 @@ export function configFromEnv(env = process.env) {
   if (scheduleBucket && !BUCKET_RE.test(scheduleBucket)) configError('PB_NITRO_SCHEDULE_BUCKET');
   const scheduleRegion = String(env.PB_NITRO_SCHEDULE_REGION || 'us-east-1').trim();
   if (!REGION_RE.test(scheduleRegion)) configError('PB_NITRO_SCHEDULE_REGION');
+  const vaultBucketByRegion = env.PB_NITRO_VAULT_BUCKET_BY_REGION
+    ? jsonMap(env.PB_NITRO_VAULT_BUCKET_BY_REGION, 'PB_NITRO_VAULT_BUCKET_BY_REGION')
+    : Object.fromEntries(regions.map(region => [region, `pb-nitro-vaults-${accountId}-${region}`]));
   return Object.freeze({
     accountId, parentAmiByRegion, subnetByRegion, securityGroupByRegion, kmsKeyByRegion, eifBucketByRegion,
+    vaultBucketByRegion: Object.freeze(vaultBucketByRegion),
     regions: Object.freeze(regions), allowedPcr0s: Object.freeze(allowedPcr0s), instanceProfile,
     agentBundle, agentBundleSha256, allowedInstanceTypes: Object.freeze(allowedInstanceTypes), maxRunSecondsMax,
     scheduleBucket, scheduleRegion,
@@ -90,10 +94,18 @@ export function validateLaunch(body, config) {
   if (options.schedule && !AWS_KMS_ARN_RE.test(options.schedule.kmsKey || '')) throw fail('nitro_bundles_not_yet', 400);
   if (options.selectionStore && !AWS_KMS_ARN_RE.test(options.selectionStore.kmsKey || '')) throw fail('nitro_bundles_not_yet', 400);
   if (parsed?.mode === 'scheduled') throw fail('nitro_bundles_not_yet', 400);
-  const cpuCount = Number(body.enclaveCpuCount || 4);
-  const memoryMiB = Number(body.enclaveMemoryMiB || 24576);
-  if (![2, 4, 6, 8].includes(cpuCount)) throw fail('invalid_enclave_cpu');
-  if (!Number.isSafeInteger(memoryMiB) || memoryMiB < 4096 || memoryMiB > 114688) throw fail('invalid_enclave_memory');
+  // Size the enclave to fit the chosen parent EC2 instance:
+  // 4-vCPU / 16 GiB .xlarge hosts allocate 2 vCPU + 12 GiB to the enclave (leaving 2 vCPU + 4 GiB for the parent);
+  // 8-vCPU / 32+ GiB .2xlarge hosts allocate 4 vCPU + 24 GiB by default.
+  const isXlarge = /\.xlarge$/.test(instanceType);
+  const defaultCpu = isXlarge ? 2 : 4;
+  const maxCpu = isXlarge ? 2 : 8;
+  const defaultMemoryMiB = isXlarge ? 12288 : 24576;
+  const maxMemoryMiB = isXlarge ? 12288 : 114688;
+  const cpuCount = Number(body.enclaveCpuCount || defaultCpu);
+  const memoryMiB = Number(body.enclaveMemoryMiB || defaultMemoryMiB);
+  if (![2, 4, 6, 8].includes(cpuCount) || cpuCount > maxCpu) throw fail('invalid_enclave_cpu');
+  if (!Number.isSafeInteger(memoryMiB) || memoryMiB < 4096 || memoryMiB > maxMemoryMiB) throw fail('invalid_enclave_memory');
   return Object.freeze({ jobId, region, pcr0, instanceType, maxRunSeconds, secretPayload, parsedSecret: parsed, cpuCount, memoryMiB });
 }
 

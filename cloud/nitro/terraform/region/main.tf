@@ -211,9 +211,49 @@ resource "aws_s3_bucket_versioning" "artifacts" {
   versioning_configuration { status = "Enabled" }
 }
 
+# --- Managed encrypted capsule vault (ciphertext only; 30-day rolling expiration). ---
+resource "aws_s3_bucket" "vaults" {
+  bucket = "pb-nitro-vaults-${var.account_id}-${var.region}"
+}
+
+resource "aws_s3_bucket_public_access_block" "vaults" {
+  bucket                  = aws_s3_bucket.vaults.id
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+
+resource "aws_s3_bucket_server_side_encryption_configuration" "vaults" {
+  bucket = aws_s3_bucket.vaults.id
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm = "AES256"
+    }
+  }
+}
+
+resource "aws_s3_bucket_lifecycle_configuration" "vaults" {
+  bucket = aws_s3_bucket.vaults.id
+  rule {
+    id     = "expire-capsules-30d"
+    status = "Enabled"
+    filter {
+      prefix = "vaults/"
+    }
+    expiration {
+      days = 30
+    }
+    abort_incomplete_multipart_upload {
+      days_after_initiation = 1
+    }
+  }
+}
+
 output "region" { value = var.region }
 output "parent_ami" { value = nonsensitive(data.aws_ssm_parameter.parent_ami.value) }
 output "subnet_id" { value = aws_subnet.parents.id }
 output "security_group_id" { value = aws_security_group.parents.id }
 output "kms_key_id" { value = aws_kms_key.job.key_id }
 output "eif_bucket" { value = aws_s3_bucket.artifacts.bucket }
+output "vault_bucket" { value = aws_s3_bucket.vaults.bucket }

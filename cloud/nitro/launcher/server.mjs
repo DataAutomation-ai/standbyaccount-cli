@@ -37,6 +37,10 @@ export function createRouter({ launcher, tokenSha256, log = () => {} } = {}) {
     '/result': body => launcher.result(body),
     '/delete-bundle': body => launcher.deleteBundle(body),
     '/logs': body => launcher.logs(body),
+    '/vault-list': body => launcher.vaultList(body),
+    '/vault-presign': body => launcher.vaultPresign(body),
+    '/vault-delete': body => launcher.vaultDelete(body),
+    '/vault-enforce': body => launcher.vaultEnforce(body),
   };
   return async (path, authorization, rawBody) => {
     const route = routes[path];
@@ -83,8 +87,12 @@ export function createRuntime({ env = process.env } = {}) {
     if (!cwByRegion.has(region)) cwByRegion.set(region, new CloudWatchLogsClient({ region }));
     return cwByRegion.get(region);
   };
+  const getCredentials = async region => {
+    const client = s3ForRegion(region);
+    return typeof client.config?.credentials === 'function' ? client.config.credentials() : null;
+  };
   const log = entry => console.log(JSON.stringify(entry));
-  const launcher = createLauncher({ config, ec2ForRegion, kmsForRegion, s3ForRegion, cwForRegion, log });
+  const launcher = createLauncher({ config, ec2ForRegion, kmsForRegion, s3ForRegion, cwForRegion, getCredentials, log });
   const router = createRouter({ launcher, tokenSha256, log });
   router.launcher = launcher;
   return router;

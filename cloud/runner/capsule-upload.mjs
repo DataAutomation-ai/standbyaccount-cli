@@ -16,7 +16,7 @@ import { open } from 'node:fs/promises';
 import { parseCapsuleFilename } from './capsule-build.mjs';
 
 const fail = (code, extra = {}) => { throw Object.assign(new Error(code), { code, ...extra }); };
-export const CAPSULE_PROVIDERS = Object.freeze(['s3', 'r2', 'google-drive', 'dropbox', 'onedrive']);
+export const CAPSULE_PROVIDERS = Object.freeze(['standby-s3', 's3', 'r2', 'google-drive', 'dropbox', 'onedrive']);
 
 /** Read [start, start+length) of a local file. */
 async function readPart(path, start, length) {
@@ -305,6 +305,11 @@ const LISTERS = { s3: listS3, r2: listS3, 'google-drive': listDrive, dropbox: li
 
 /** List saved `.pbenc` capsules in the customer's storage, newest first. */
 export async function listCapsules({ provider, auth, fetchImpl = globalThis.fetch }) {
+  if (provider === 'standby-s3') {
+    if (!auth || typeof auth.list !== 'function') fail('capsule_storage_not_configured');
+    const rows = await auth.list();
+    return Array.isArray(rows) ? rows.map(row => ({ ...row, lineage: parseCapsuleFilename(row?.name || '') })) : rows;
+  }
   const list = LISTERS[provider] || fail('unsupported_storage_provider');
   const rows = await list({ auth: provider === 'r2' ? { ...auth, provider: 'r2' } : auth, fetchImpl });
   return Array.isArray(rows) ? rows.map(row => ({ ...row, lineage: parseCapsuleFilename(row?.name || '') })) : rows;
@@ -312,12 +317,22 @@ export async function listCapsules({ provider, auth, fetchImpl = globalThis.fetc
 
 /** Upload the capsule. `auth` is the S3 entry ({bucket, region, prefix, accessKeyId, secretAccessKey, sessionToken?}) or { accessToken }. */
 export async function uploadCapsule({ provider, file, size, name, auth, fetchImpl = globalThis.fetch, chunkBytes = undefined }) {
+  if (provider === 'standby-s3') {
+    if (!auth || typeof auth.upload !== 'function') fail('capsule_storage_not_configured');
+    return auth.upload({ file, size, name });
+  }
   const up = UPLOADERS[provider] || fail('unsupported_storage_provider');
   return up({ file, size, name, auth: provider === 'r2' ? { ...auth, provider: 'r2' } : auth, fetchImpl, ...(chunkBytes ? { chunkBytes } : {}) });
 }
 
 /** The uploaded capsule as a byte stream, read back from the customer's storage (for the SHA-256 check). */
 export async function downloadCapsule({ provider, ref, auth, fetchImpl = globalThis.fetch }) {
+  if (provider === 'standby-s3') {
+    if (!auth || typeof auth.download !== 'function') fail('capsule_storage_not_configured');
+    const body = await auth.download({ ref });
+    if (!body) fail('capsule_upload_refused', { step: 'read_back' });
+    return body;
+  }
   const down = DOWNLOADERS[provider] || fail('unsupported_storage_provider');
   const body = await down({ ref, auth: provider === 'r2' ? { ...auth, provider: 'r2' } : auth, fetchImpl });
   if (!body) fail('capsule_upload_refused', { step: 'read_back' });

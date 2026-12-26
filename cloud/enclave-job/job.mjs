@@ -44,6 +44,7 @@ import { preflightLines, publicRefused } from './signin-preflight.mjs';
 import { failureOf, publicRunMode, runModeLine } from './failure-report.mjs';
 import { capsuleSource, capsuleVault, capsuleVaults, connectStorage, fetchAndOpenCapsule, isCapsuleRoute, isRestoreRoute, listCapsules, makeCapsule, publicCapsule, renewableVault, requireCapsulePasswordFor, routeWritesTarget, scheduledStorageError, scheduledUploadError } from './capsule-job.mjs';
 import { createEarlyTracker, enableExtensionsSql, EXTENSIONS_SOURCE_SQL, EXTENSIONS_TARGET_SQL, extensionsVerdict, parseExtensionReads, VECTOR_SOURCE_SQL, VECTOR_TARGET_SQL, vectorVerdict } from './early-tests.mjs';
+import { applyDestClusterParams, DEST_PARAMS_SQL, evaluateDestCapacity, evaluateDestParams, SOURCE_OBJECT_COUNT_SQL, SOURCE_STORAGE_BYTES_SQL } from './dest-params.mjs';
 import { SCHEDULED_CAPSULE_ROUTE, SCHEDULED_CAPSULE_ROUTES, bundleAad, isSupportedBundleKmsKey, peekBundleVersion, kmsBundleUnwrapper, kmsBundleWrapper, openBundle, parseBundleContent, parseScheduleOption,
   readBundleObject, sealBundle, writeBundleObject } from './schedule-bundle.mjs';
 
@@ -241,7 +242,7 @@ function parseSealedJob(job, out) {
   if (job.source !== undefined || job.target !== undefined) fail('job_secret_unknown_key');
   const scheduled = job.mode === 'scheduled-copy';
   const options = isObject(job.options) ? job.options : fail('invalid_options');
-  onlyKeys(options, ['handoff', 'maxDumpBytes', 'storageMode', 'copiers', 'manifest', 'expectRefs', 'oauth', 'oauthTarget', 'schedule', 'selectionStore', 'storageClients', 'ping'], 'invalid_options');
+  onlyKeys(options, ['handoff', 'maxDumpBytes', 'storageMode', 'copiers', 'manifest', 'expectRefs', 'oauth', 'oauthTarget', 'schedule', 'selectionStore', 'storageClients', 'managedVault', 'ping'], 'invalid_options');
   // Daily ping: a scheduled job that only asks both databases a few fixed read-only questions. Never together with a live copy.
   if (options.ping !== undefined && typeof options.ping !== 'boolean') fail('invalid_options');
   const ping = options.ping === true;
@@ -307,9 +308,16 @@ function sealedJobOptions(options) {
       || !/^projects\/[a-z0-9-]+\/locations\/[a-z0-9-]+\/keyRings\/[A-Za-z0-9_-]+\/cryptoKeys\/[A-Za-z0-9_-]+$/.test(m.kmsKey || '')) fail('invalid_options');
   }
   const selectionStore = options.selectionStore === undefined ? null : parseSelectionStore(options.selectionStore);
+  let managedVault = null;
+  if (options.managedVault !== undefined) {
+    const mv = options.managedVault;
+    if (!isObject(mv) || !/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(mv.bucket || '') || !/^[a-z]{2}-[a-z]+-\d$/.test(mv.region || '')
+      || !/^vaults\/[0-9a-f]{32}\/$/.test(mv.prefix || '')) fail('invalid_options');
+    managedVault = { bucket: mv.bucket, region: mv.region, prefix: mv.prefix };
+  }
   return { options: {
     excludeTables: [], excludeBuckets: [], excludeObjects: [], copiers: options.copiers ?? 8, cleanTarget: false, confirmTarget: null,
-    maxDumpBytes: options.maxDumpBytes ?? null, storageMode: options.storageMode ?? 'full', manifest: options.manifest ?? null, selectionStore } };
+    maxDumpBytes: options.maxDumpBytes ?? null, storageMode: options.storageMode ?? 'full', manifest: options.manifest ?? null, selectionStore, managedVault } };
 }
 
 /** selections/<32 hex: account hash>/<job id>.selection */
@@ -370,7 +378,7 @@ export function sealedAttestedJob(jobId, refs) {
  * Fill a sealed job from what the customer sealed: endpoints, the overwrite choice (bound to the destination's
  * own ref), and the exclusion rules resolved against the source's real tables and buckets.
  */
-export async function applySealedCopy(job, secrets, { listSource, checkTarget, resolveSignIn = null, earlySignIns = null, pick = null, inspect = null, onTest = null, peek = null, vector = null, extensions = null, storage = null }) {
+export async function applySealedCopy(job, secrets, { listSource, checkTarget, resolveSignIn = null, earlySignIns = null, pick = null, inspect = null, onTest = null, peek = null, vector = null, extensions = null, destCapacity = null, destParams = null, storage = null }) {
   const sealed = parseSealedCopy(secrets);
   // Storage capsules (owner 2026-11-24, strategies B, C and D): refused before anything is read when this copier cannot store one
   // (no storage connector given) or the page sent no single supported storage place. Any other route is refused as before.
@@ -416,13 +424,13 @@ export async function applySealedCopy(job, secrets, { listSource, checkTarget, r
     try {
       sealed.source = supabaseEndpoint({ dbUrl: resolved.source.dbUrl, supabaseUrl: resolved.source.supabaseUrl, serviceRoleKey: resolved.source.serviceRoleKey }, 'source');
       sealed.target = resolved.target ? supabaseEndpoint({ dbUrl: resolved.target.dbUrl, supabaseUrl: resolved.target.supabaseUrl, serviceRoleKey: resolved.target.serviceRoleKey }, 'target') : null;
-      return await applyEndpoints(jobWithRefs, sealed, { listSource, checkTarget, session, pick, inspect, onTest, peek, vector, extensions, storage });
+      return await applyEndpoints(jobWithRefs, sealed, { listSource, checkTarget, session, pick, inspect, onTest, peek, vector, extensions, destParams, storage });
     } catch (error) { await session.close(); throw error; }
   }
-  return applyEndpoints(job, sealed, { listSource, checkTarget, session, pick, inspect, onTest, peek, vector, extensions, storage });
+  return applyEndpoints(job, sealed, { listSource, checkTarget, session, pick, inspect, onTest, peek, vector, extensions, destParams, storage });
 }
 
-async function applyEndpoints(job, sealed, { listSource, checkTarget, session, pick = null, inspect = null, onTest = null, peek = null, vector = null, extensions = null, storage = null }) {
+async function applyEndpoints(job, sealed, { listSource, checkTarget, session, pick = null, inspect = null, onTest = null, peek = null, vector = null, extensions = null, destParams = null, storage = null }) {
   const route = sealed.route || 'direct';
   requireCapsulePasswordFor(route, sealed.capsulePassword);
   // Storage Capsule Only (B) never reads or writes the destination: its checks are skipped, not run.
@@ -438,7 +446,7 @@ async function applyEndpoints(job, sealed, { listSource, checkTarget, session, p
   if (!session) { onTest?.('source_signin', 'skipped'); onTest?.('target_signin', 'skipped'); }
   let targetCounts = null, mode = 'blank';
   const typed = writesTarget && sealed.confirm === true && Boolean(peek) && Boolean(session?.signIns) && Boolean(pick);
-  if (!writesTarget) { onTest?.('destination', 'skipped'); onTest?.('vector', 'skipped'); onTest?.('extensions', 'skipped'); }
+  if (!writesTarget) { onTest?.('destination', 'skipped'); onTest?.('dest_capacity', 'skipped'); onTest?.('dest_params', 'skipped'); onTest?.('vector', 'skipped'); onTest?.('extensions', 'skipped'); }
   else {
   onTest?.('destination', 'running');
   targetCounts = await checkTarget(sealed.target.dbUrl);
@@ -451,6 +459,47 @@ async function applyEndpoints(job, sealed, { listSource, checkTarget, session, p
   } catch (error) { onTest?.('destination', 'fail', { code: error?.code, counts: held }); throw error; }
   // Not empty is not a failure: the page shows it yellow, "Content detected"; an earlier copy of this source is named as such.
   onTest?.('destination', 'pass', { counts: held, ...(mode === 'update' || mode === 'update-ask' ? { code: 'earlier_copy' } : mode === 'blank' ? {} : { code: 'content_detected' }) });
+  if (typeof destCapacity === 'function') {
+    onTest?.('dest_capacity', 'running');
+    let capVerdict;
+    try {
+      capVerdict = await destCapacity({
+        sourceDbUrl: sealed.source?.dbUrl || null,
+        targetRef: sealed.target.ref,
+        targetToken: session?.signIns?.target ? await session.signIns.target.token().catch(() => null) : null,
+        scrubDestination: mode === 'scrub' || mode === 'update' || mode === 'update-ask' || mode === 'override-ask',
+      });
+    } catch {
+      capVerdict = { ok: true, code: 'capacity_unverified', metrics: null };
+    }
+    if (capVerdict && capVerdict.ok === false) {
+      onTest?.('dest_capacity', 'fail', { code: capVerdict.code || 'destination_disk_short', ...(capVerdict.metrics ? { capacity: capVerdict.metrics } : {}) });
+      fail(capVerdict.code || 'destination_disk_short');
+    }
+    onTest?.('dest_capacity', 'pass', { code: capVerdict?.code || 'capacity_ok', ...(capVerdict?.metrics ? { capacity: capVerdict.metrics } : {}) });
+  } else {
+    onTest?.('dest_capacity', 'skipped');
+  }
+  if (typeof destParams === 'function') {
+    onTest?.('dest_params', 'running');
+    try {
+      const dp = await destParams({
+        sourceDbUrl: sealed.source?.dbUrl || null,
+        targetDbUrl: sealed.target.dbUrl,
+        targetRef: sealed.target.ref,
+        targetToken: session?.signIns?.target ? await session.signIns.target.token().catch(() => null) : null,
+        isBlank: mode === 'blank',
+      });
+      onTest?.('dest_params', 'pass', {
+        code: dp?.adjustments?.length ? 'dest_params_adjusted' : 'dest_params_ok',
+        ...(dp?.adjustments?.length ? { params: dp.adjustments } : {}),
+      });
+    } catch {
+      onTest?.('dest_params', 'pass', { code: 'dest_params_unverified' });
+    }
+  } else {
+    onTest?.('dest_params', 'skipped');
+  }
   }
   const update = mode === 'update' || mode === 'update-ask' || mode === 'override-ask';
   // Auto-enable (owner 2026-11-24): the checks only list what to turn on; it is turned on after every check passed, as the first write.
@@ -1008,7 +1057,7 @@ export async function runEnclaveJob({ env, getDefaultToken, getAttestationToken,
       // account that REALLY refuses it is the customer's to fix: schedule_storage_expired, the schedule pauses, they set up a new agent. One that
       // could not be reached is schedule_storage_unreachable: an ordinary failed run (capsule-job.mjs scheduledStorageError).
       const renewStorage = capsule ? async vault => {
-        try { return await connectStorage({ vault, clients: job.storageClients, exchange: capsule.exchange, refresh: capsule.refresh, quota: capsule.quota, fetchImpl }); }
+        try { return await connectStorage({ vault, clients: job.storageClients, exchange: capsule.exchange, refresh: capsule.refresh, quota: capsule.quota, managedVault: capsule.managedVault || null, fetchImpl }); }
         catch (error) { throw scheduledStorageError(error); }
       } : null;
       job = await applyScheduledCopy(job, content, { listSource: during('source_list', listSource), checkTarget: during('destination_check', checkTarget), resolveSignIn, storage: renewStorage,
@@ -1104,18 +1153,20 @@ export async function runEnclaveJob({ env, getDefaultToken, getAttestationToken,
       };
       const peekDestination = async ({ counts, sourceDbUrl, targetDbUrl, targetToken, targetRef, sourceRef = null }) => {
         const json = text => { try { return JSON.parse(text); } catch { return null; } };
-        const [peeked, sizeText, cap] = await Promise.all([
+        const [peeked, sizeText, storageText, cap] = await Promise.all([
           readValue(targetDbUrl, TARGET_PEEK_SQL).then(json, () => null),
           readValue(sourceDbUrl, SOURCE_SIZE_SQL).catch(() => null),
+          readValue(sourceDbUrl, SOURCE_STORAGE_BYTES_SQL).catch(() => '0'),
           fetchDestinationCapacity({ token: targetToken, projectRef: targetRef, fetchImpl }).catch(() => null),
         ]);
         const sourceBytes = /^[0-9]{1,18}$/.test(String(sizeText ?? '').trim()) ? Number(String(sizeText).trim()) : null;
+        const sourceStorageBytes = /^[0-9]{1,18}$/.test(String(storageText ?? '').trim()) ? Number(String(storageText).trim()) : 0;
         // Clearing and loading happen in one transaction (so a failed load leaves the destination as it was): the old data's space is
         // only freed at the end, and the room is therefore judged against the free disk as it is now.
-        const blocks = cap && sourceBytes !== null ? destinationBlocks(cap, { dbBytes: sourceBytes, storageBytes: 0 }) : null;
+        const blocks = cap && sourceBytes !== null ? destinationBlocks(cap, { dbBytes: sourceBytes, storageBytes: sourceStorageBytes }) : null;
         const report = destinationReport({ counts, peek: peeked, cap, sourceBytes, blocks, sourceRef });
         note(`destination read before asking you: ${report.earlierCopy ? 'an earlier PortaBase copy of this source (incremental update)' : report.overrideNeeded ? 'it holds something' : 'empty'}, disk ${report.disk.sizeGb ?? '?'} GB (${report.disk.freeGb ?? '?'} GB free), `
-          + `auto-growth ${report.disk.autoGrow === null ? 'unknown' : report.disk.autoGrow ? 'on' : 'off'}, source ${report.disk.sourceGb ?? '?'} GB, fits: ${report.disk.fits === null ? 'unknown' : report.disk.fits ? 'yes' : 'no'}`);
+          + `auto-growth ${report.disk.autoGrow === null ? 'unknown' : report.disk.autoGrow ? 'on' : 'off'}, source DB ${report.disk.sourceGb ?? '?'} GB + Storage ${Math.round(sourceStorageBytes / 1e6)} MB, fits: ${report.disk.fits === null ? 'unknown' : report.disk.fits ? 'yes' : 'no'}`);
         return report;
       };
       const pick = async ({ dbUrl, sourceRef, targetRef = null, confirm = null, withInventory = true, overwriteNeeded = false, destination = null }) => {
@@ -1143,11 +1194,51 @@ export async function runEnclaveJob({ env, getDefaultToken, getAttestationToken,
         }
         return picked;
       };
+      const checkDestCapacity = async ({ sourceDbUrl, targetRef, targetToken, scrubDestination = false }) => {
+        const [dbText, storageText, cap] = await Promise.all([
+          sourceDbUrl ? readValue(sourceDbUrl, SOURCE_SIZE_SQL).catch(() => null) : Promise.resolve(null),
+          sourceDbUrl ? readValue(sourceDbUrl, SOURCE_STORAGE_BYTES_SQL).catch(() => '0') : Promise.resolve('0'),
+          targetToken && targetRef ? fetchDestinationCapacity({ token: targetToken, projectRef: targetRef, fetchImpl }).catch(() => null) : Promise.resolve(null),
+        ]);
+        const dbBytes = /^[0-9]{1,18}$/.test(String(dbText ?? '').trim()) ? Number(String(dbText).trim()) : null;
+        const storageBytes = /^[0-9]{1,18}$/.test(String(storageText ?? '').trim()) ? Number(String(storageText).trim()) : 0;
+        const verdict = evaluateDestCapacity({ cap, dbBytes, storageBytes, headroom: 1.25, scrubDestination });
+        note(verdict.notice);
+        return verdict;
+      };
+      const checkDestParams = async ({ sourceDbUrl, targetDbUrl, targetRef, targetToken, isBlank }) => {
+        const [destRaw, srcCountRaw] = await Promise.all([
+          readValue(targetDbUrl, DEST_PARAMS_SQL).catch(() => null),
+          sourceDbUrl ? readValue(sourceDbUrl, SOURCE_OBJECT_COUNT_SQL).catch(() => '0') : Promise.resolve('0'),
+        ]);
+        const sourceObjectCount = Number.parseInt(String(srcCountRaw || '0').trim(), 10) || 0;
+        const verdict = evaluateDestParams({ sourceObjectCount, current: destRaw });
+        if (verdict.needsClusterPatch && isBlank && targetToken && targetRef) {
+          const applied = await applyDestClusterParams({
+            targetRef,
+            managementToken: targetToken,
+            clusterPatch: verdict.clusterPatch,
+            fetchImpl,
+            waitReady: async () => {
+              const wait = sleep || (ms => new Promise(r => setTimeout(r, ms)));
+              for (let attempt = 0; attempt < 10; attempt++) {
+                await wait(3000);
+                const ok = await readValue(targetDbUrl, 'SELECT 1::text').then(() => true, () => false);
+                if (ok) return;
+              }
+            },
+          });
+          note(applied.applied ? verdict.notice : `destination Postgres cluster parameter update could not be applied automatically (${applied.reason}); continuing with session tuning`);
+        } else {
+          note(verdict.notice);
+        }
+        return verdict;
+      };
       try {
         job = await applySealedCopy(job, copySecrets, { listSource: during('source_list', listSource), checkTarget: during('destination_check', checkTarget),
-          resolveSignIn: trackSignIn(during('signin', resolveSignIn)), earlySignIns: earlyExchangedSignIns, pick, inspect: during('access_check', inspect), peek: readValue ? during('destination_check', peekDestination) : null, vector: readValue ? during('destination_check', checkVector) : null, extensions: readValue ? during('destination_check', checkExtensions) : null,
+          resolveSignIn: trackSignIn(during('signin', resolveSignIn)), earlySignIns: earlyExchangedSignIns, pick, inspect: during('access_check', inspect), peek: readValue ? during('destination_check', peekDestination) : null, vector: readValue ? during('destination_check', checkVector) : null, extensions: readValue ? during('destination_check', checkExtensions) : null, destCapacity: readValue ? during('destination_check', checkDestCapacity) : null, destParams: readValue ? during('destination_check', checkDestParams) : null,
           // Storage capsules: the customer's storage sign-in, finished and checked here (only when this copier has the storage connectors).
-          storage: capsule ? vault => connectStorage({ vault, clients: job.storageClients, exchange: capsule.exchange, quota: capsule.quota, fetchImpl }) : null,
+          storage: capsule ? vault => connectStorage({ vault, clients: job.storageClients, exchange: capsule.exchange, quota: capsule.quota, managedVault: capsule.managedVault || null, fetchImpl }) : null,
           onTest: early ? (id, status, extra = {}) => early.set(id, { status, ...extra }) : null });
       } catch (error) {
         // A refused early test is noted in the shared error path below (sealed and scheduled runs alike).
@@ -1205,11 +1296,15 @@ export async function runEnclaveJob({ env, getDefaultToken, getAttestationToken,
     // Room at the destination, checked once the real database size is known and before anything is written. A read that fails
     // or an unverifiable plan never blocks (the copy then simply runs); only a clear shortfall does.
     const destinationRoom = job.signInSession && job.expectRefs ? async dbBytes => {
-      const cap = await fetchDestinationCapacity({ token: await job.signInSession.signIns.target.token(), projectRef: job.expectRefs.target, fetchImpl }).catch(() => null);
+      const [cap, storageText] = await Promise.all([
+        fetchDestinationCapacity({ token: await job.signInSession.signIns.target.token(), projectRef: job.expectRefs.target, fetchImpl }).catch(() => null),
+        readValue && copy.source?.dbUrl ? readValue(copy.source.dbUrl, SOURCE_STORAGE_BYTES_SQL).catch(() => '0') : Promise.resolve('0'),
+      ]);
+      const storageBytes = /^[0-9]{1,18}$/.test(String(storageText ?? '').trim()) ? Number(String(storageText).trim()) : 0;
       const word = v => (typeof v === 'string' && /^[A-Za-z0-9 ]{1,16}$/.test(v) ? v : 'unknown');
       const gb = v => (Number.isFinite(v) && v >= 0 ? String(Math.round(v * 10) / 10) : '?');
-      note(`destination: ${word(cap?.compute)} compute, ${word(cap?.plan)} plan, disk ${gb(cap?.diskSizeGb)} GB (${gb(cap?.diskAvailBytes / 1e9)} GB free)`);
-      return destinationBlocks(cap, { dbBytes, storageBytes: 0 }).find(code => !UNVERIFIED_DESTINATION_BLOCKS.includes(code)) || null;
+      note(`destination: ${word(cap?.compute)} compute, ${word(cap?.plan)} plan, disk ${gb(cap?.diskSizeGb)} GB (${gb(cap?.diskAvailBytes / 1e9)} GB free), source Storage ${Math.round(storageBytes / 1e6)} MB`);
+      return destinationBlocks(cap, { dbBytes, storageBytes }).find(code => !UNVERIFIED_DESTINATION_BLOCKS.includes(code)) || null;
     } : null;
     // Auto-Enable Required Database Extensions in Destination (owner 2026-11-24): after every preflight check passed and the customer
     // answered, the first write turns on what the checks listed. A refusal stops the copy here; nothing else has been written.

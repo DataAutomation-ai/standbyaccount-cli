@@ -29,6 +29,7 @@ import { buildCapsule } from '../../runner/capsule-build.mjs';
 import { pinSessionDefaults, sessionIdentity, supabaseCaFromEnv } from '../../../netlify/shared/copy-db.mjs';
 import { onControlMessages, sendControl } from '../lib/control.mjs';
 import { generateRecipientKeyPair, openJobEnvelope } from '../lib/job-envelope.mjs';
+import { createEnclaveManagedVaultClient } from '../lib/managed-vault.mjs';
 import { AWS_KMS_ARN_RE, createNitroBundleStore } from '../lib/schedule-store.mjs';
 import { assertTunnelUp, createEnclaveNetwork } from './network.mjs';
 import { nitroTokenProvider, requestAttestation } from './nsm.mjs';
@@ -137,6 +138,15 @@ export async function runSupervisor({
     jobId,
     defaultRegion: 'us-east-1',
   });
+  const managedVault = job.options?.managedVault
+    ? createEnclaveManagedVaultClient({
+      s3: makeS3({ region: job.options.managedVault.region, credentials: awsCreds }),
+      bucket: job.options.managedVault.bucket,
+      region: job.options.managedVault.region,
+      prefix: job.options.managedVault.prefix,
+      pcr0: announced.pcr0 || env.PB_NITRO_PCR0 || '',
+    })
+    : null;
   const code = await runJob({
     env: jobEnv,
     requirePgCa: true,
@@ -173,6 +183,7 @@ export async function runSupervisor({
       exchange: exchangeRunnerStorageOAuth,
       refresh: refreshRunnerStorageOAuth,
       quota: fetchStorageVaultQuota,
+      managedVault,
       build: ({ source, token, stageDir, cli, onPhase, options }) => buildCapsule({
         source: { dbUrl: source.dbUrl, ref: source.ref },
         storage: createStorageReader({ url: source.storageUrl, key: source.storageKey }),

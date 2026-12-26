@@ -20,7 +20,7 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 
 export const CAPSULE_ROUTES = Object.freeze(['vault-only', 'vault-and-supabase', 'vault-to-supabase', 'capsule-restore']);
-export const CAPSULE_STORAGE = Object.freeze(['s3', 'r2', 'google-drive', 'dropbox', 'onedrive']);
+export const CAPSULE_STORAGE = Object.freeze(['standby-s3', 's3', 'r2', 'google-drive', 'dropbox', 'onedrive']);
 export const isCapsuleRoute = route => CAPSULE_ROUTES.includes(route);
 export const isRestoreRoute = route => route === 'capsule-restore';
 /** Does this route write the destination project? (B does not.) */
@@ -42,6 +42,8 @@ export function requireCapsulePasswordFor(route, password) {
  * Dropbox's refresh token or a long-lived S3 key pair. Null when there is none (the schedule then does not start: fail closed).
  */
 export function renewableVault(vault, storage) {
+  // StandbyAccount Encrypted S3 Vault uses the regional Nitro parent IAM role via S3 VPC endpoint: always renewable.
+  if (vault?.provider === 'standby-s3') return { provider: 'standby-s3' };
   // Dropbox and Google Drive: a refresh token. Google sends one only with the first consent (access_type=offline, prompt=consent); with none
   // there is nothing to renew and no schedule is made (fail closed).
   if (vault?.provider === 'dropbox' || vault?.provider === 'google-drive') return storage?.renewal ? { provider: vault.provider, refreshToken: storage.renewal } : null;
@@ -134,7 +136,12 @@ const refusedByProvider = error => [400, 401, 403].includes(error?.status) && er
  * Preflight: finish the storage sign-in (OAuth: swap the sealed one-time code with our app's secret) and check the account answers.
  * Returns { provider, auth, check } where auth is what the uploader needs. Writes nothing.
  */
-export async function connectStorage({ vault, clients, exchange, refresh = null, quota, fetchImpl = globalThis.fetch }) {
+export async function connectStorage({ vault, clients, exchange, refresh = null, quota, managedVault = null, fetchImpl = globalThis.fetch }) {
+  if (vault.provider === 'standby-s3') {
+    if (!managedVault) fail('capsule_storage_not_configured');
+    const check = await managedVault.probe().catch(() => fail('capsule_storage_unreachable'));
+    return { provider: 'standby-s3', auth: managedVault, check };
+  }
   if (vault.provider === 's3') return { provider: 's3', auth: vault, check: await probeS3(vault, fetchImpl) };
   if (vault.provider === 'r2') { const auth = r2CapsuleVault(vault); return { provider: 'r2', auth, check: await probeR2(auth, fetchImpl) }; }
   const client = clients?.[vault.provider];

@@ -35,8 +35,16 @@ test('launcher config refuses any account but the owner-approved exception scope
   assert.throws(() => configFromEnv({ ...ENV, PB_NITRO_ACCOUNT_ID: '111122223333' }), /invalid_config: PB_NITRO_ACCOUNT_ID/);
   const config = configFromEnv(ENV);
   assert.deepEqual([...config.regions], ['us-east-1']);
-  const body = { jobId: 'cp-test1', zone: 'us-east-1', imageDigest: PCR0, machine: 'm6i.2xlarge', maxRunSeconds: 5400, secretPayload: JSON.stringify({ jobId: 'cp-test1', options: {} }) };
-  assert.equal(validateLaunch(body, config).region, 'us-east-1', 'zone carries the AWS region on this provider');
+  const body = { jobId: 'cp-test1', zone: 'us-east-1', imageDigest: PCR0, machine: 'm6a.xlarge', maxRunSeconds: 5400, secretPayload: JSON.stringify({ jobId: 'cp-test1', options: {} }) };
+  const xlargePlan = validateLaunch(body, config);
+  assert.equal(xlargePlan.region, 'us-east-1', 'zone carries the AWS region on this provider');
+  assert.equal(xlargePlan.cpuCount, 2, '4-vCPU .xlarge host defaults to 2 enclave vCPUs');
+  assert.equal(xlargePlan.memoryMiB, 12288, '16 GiB .xlarge host defaults to 12 GiB enclave RAM');
+  assert.throws(() => validateLaunch({ ...body, enclaveCpuCount: 4 }, config), /invalid_enclave_cpu/);
+  assert.throws(() => validateLaunch({ ...body, enclaveMemoryMiB: 24576 }, config), /invalid_enclave_memory/);
+  const twoXPlan = validateLaunch({ ...body, machine: 'm6i.2xlarge' }, config);
+  assert.equal(twoXPlan.cpuCount, 4);
+  assert.equal(twoXPlan.memoryMiB, 24576);
   assert.throws(() => validateLaunch({ ...body, imageDigest: '00'.repeat(48) }, config), /image_not_allowed/);
   const scheduled = { ...body, secretPayload: JSON.stringify({ jobId: 'cp-test1', options: { selectionStore: { bucket: 'x' } } }) };
   assert.throws(() => validateLaunch(scheduled, config), /nitro_bundles_not_yet/, 'Google-bundle-gated jobs refuse definitely');
