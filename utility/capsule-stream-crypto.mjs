@@ -12,7 +12,7 @@
  * Truncation, reordering, duplication and header edits all fail authentication. Plaintext is released only after its segment
  * passed its tag check. Error `code`s are fixed words; no error ever contains the password or any file content.
  */
-import { createCipheriv, createDecipheriv, createHash, randomBytes, scrypt as scryptCallback } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes, scrypt as scryptCallback } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -23,13 +23,17 @@ const scrypt = promisify(scryptCallback);
 
 export const PBENC_MAGIC = Buffer.from('PBCAPENC', 'latin1');
 export const PBENC_VERSION = 1;
+export const PBENC_VERSION_V2 = 2;
 export const PBENC_NONCE_PREFIX_BYTES = 7;
 export const PBENC_HEADER_BYTES = 8 + 4 + 4 + CAPSULE_SALT_BYTES + PBENC_NONCE_PREFIX_BYTES; // 39
+export const PBENC_V2_PW_SLOT_BYTES = 12 + 32 + CAPSULE_AUTH_TAG_BYTES; // 60 (iv + wrappedCek + tag)
+export const PBENC_V2_MASTER_SLOT_BYTES = CAPSULE_SALT_BYTES + 12 + 32 + CAPSULE_AUTH_TAG_BYTES; // 76 (salt + iv + wrappedCek + tag)
 export const PBENC_SEGMENT_BYTES = 4 * 1024 * 1024;
 export const PBENC_SEGMENT_MIN = 64 * 1024;
 export const PBENC_SEGMENT_MAX = 16 * 1024 * 1024;
 export const PBENC_EXTENSION = '.pbenc';
 const MAX_SEGMENTS = 0xffffffff;
+const RUNNER_MASTER_KEY_RE = /^pbk1_[A-Za-z0-9_-]{43}$/;
 
 const fail = (code, extra = {}) => { throw Object.assign(new Error(code), { code, capsuleCrypto: true, ...extra }); };
 
@@ -40,6 +44,29 @@ export function requireCapsulePassword(password) {
 
 const deriveKey = (password, salt) => scrypt(password, salt, CAPSULE_SCRYPT.keylen,
   { N: CAPSULE_SCRYPT.N, r: CAPSULE_SCRYPT.r, p: CAPSULE_SCRYPT.p, maxmem: CAPSULE_SCRYPT.maxmem });
+
+function deriveMasterSlotKey(masterKey, salt) {
+  if (typeof masterKey !== 'string' || !RUNNER_MASTER_KEY_RE.test(masterKey.trim())) fail('invalid_master_key');
+  return Buffer.from(hkdfSync('sha256', Buffer.from(masterKey.trim(), 'utf8'), salt, Buffer.from('pbenc-v2-master-key', 'utf8'), 32));
+}
+
+function wrapCek(cek, kek, prefixHeader, slotLabel) {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv(CAPSULE_CIPHER, kek, iv, { authTagLength: CAPSULE_AUTH_TAG_BYTES });
+  cipher.setAAD(Buffer.concat([prefixHeader, Buffer.from(slotLabel, 'utf8')]));
+  const wrapped = Buffer.concat([cipher.update(cek), cipher.final()]);
+  return Buffer.concat([iv, wrapped, cipher.getAuthTag()]);
+}
+
+function unwrapCek(slotBuf, kek, prefixHeader, slotLabel) {
+  const iv = slotBuf.subarray(0, 12);
+  const wrapped = slotBuf.subarray(12, 44);
+  const tag = slotBuf.subarray(44, 60);
+  const decipher = createDecipheriv(CAPSULE_CIPHER, kek, iv, { authTagLength: CAPSULE_AUTH_TAG_BYTES });
+  decipher.setAAD(Buffer.concat([prefixHeader, Buffer.from(slotLabel, 'utf8')]));
+  decipher.setAuthTag(tag);
+  return Buffer.concat([decipher.update(wrapped), decipher.final()]);
+}
 
 function nonce(prefix, counter, last) {
   const n = Buffer.alloc(12);
@@ -65,21 +92,47 @@ class Queue {
 
 /**
  * Encrypt a byte source (an async iterable of Buffers) into the .pbenc byte stream. Yields the header, then each sealed segment.
+ * When `masterKey` (the customer's initial runner master key `pbk1_...`) is supplied, writes a `.pbenc` v2 dual-slot envelope so
+ * BOTH `password` AND `masterKey` can independently decrypt every segment of the capsule and all its objects.
+ * Without `masterKey`, writes the classic `.pbenc` v1 format (100% backward compatible).
  * @param {AsyncIterable<Buffer>} source plaintext
  * @param {string} password the customer's capsule password (>= 16 characters)
  */
-export async function* encryptSegments(source, password, { segmentBytes = PBENC_SEGMENT_BYTES } = {}) {
+export async function* encryptSegments(source, password, { segmentBytes = PBENC_SEGMENT_BYTES, masterKey = null } = {}) {
   requireCapsulePassword(password);
   if (!Number.isInteger(segmentBytes) || segmentBytes < PBENC_SEGMENT_MIN || segmentBytes > PBENC_SEGMENT_MAX) fail('capsule_header_invalid');
+  const hasMasterKey = typeof masterKey === 'string' && RUNNER_MASTER_KEY_RE.test(masterKey.trim());
   const salt = randomBytes(CAPSULE_SALT_BYTES);
   const prefix = randomBytes(PBENC_NONCE_PREFIX_BYTES);
-  const header = Buffer.alloc(PBENC_HEADER_BYTES);
-  PBENC_MAGIC.copy(header, 0);
-  header[8] = PBENC_VERSION; header[9] = 1; header[10] = 1; header[11] = 0;
-  header.writeUInt32BE(segmentBytes, 12);
-  salt.copy(header, 16);
-  prefix.copy(header, 16 + CAPSULE_SALT_BYTES);
-  const key = await deriveKey(password, salt);
+  const prefixHeader = Buffer.alloc(PBENC_HEADER_BYTES);
+  PBENC_MAGIC.copy(prefixHeader, 0);
+  prefixHeader[8] = hasMasterKey ? PBENC_VERSION_V2 : PBENC_VERSION;
+  prefixHeader[9] = 1;
+  prefixHeader[10] = 1;
+  prefixHeader[11] = hasMasterKey ? 2 : 0;
+  prefixHeader.writeUInt32BE(segmentBytes, 12);
+  salt.copy(prefixHeader, 16);
+  prefix.copy(prefixHeader, 16 + CAPSULE_SALT_BYTES);
+
+  let header = prefixHeader;
+  let key;
+  if (hasMasterKey) {
+    const cek = randomBytes(32);
+    const pwKek = await deriveKey(password, salt);
+    const masterSalt = randomBytes(CAPSULE_SALT_BYTES);
+    const masterKek = deriveMasterSlotKey(masterKey, masterSalt);
+    try {
+      const pwSlot = wrapCek(cek, pwKek, prefixHeader, 'slot:password');
+      const masterSlot = Buffer.concat([masterSalt, wrapCek(cek, masterKek, prefixHeader, 'slot:master')]);
+      header = Buffer.concat([prefixHeader, pwSlot, masterSlot]);
+      key = cek;
+    } finally {
+      pwKek.fill(0);
+      masterKek.fill(0);
+    }
+  } else {
+    key = await deriveKey(password, salt);
+  }
   const seal = (plain, counter, last) => {
     const cipher = createCipheriv(CAPSULE_CIPHER, key, nonce(prefix, counter, last), { authTagLength: CAPSULE_AUTH_TAG_BYTES });
     cipher.setAAD(header);
@@ -103,9 +156,10 @@ export async function* encryptSegments(source, password, { segmentBytes = PBENC_
 }
 
 /**
- * Decrypt a .pbenc byte source (an async iterable of Buffers, e.g. a download) into plaintext, yielding each segment only after its
- * tag verified. Fixed error codes: capsule_not_encrypted, capsule_format_unsupported, capsule_header_invalid, capsule_decrypt_failed
- * (first segment: wrong password or damaged), capsule_damaged (a later segment), capsule_truncated.
+ * Decrypt a .pbenc byte source (v1 or v2) into plaintext using either the capsule password OR the customer's
+ * initial runner master key (`pbk1_...` for v2 dual-slot capsules), yielding each segment only after its tag verified.
+ * Fixed error codes: capsule_not_encrypted, capsule_format_unsupported, capsule_header_invalid, capsule_decrypt_failed
+ * (first segment / key unwrap: wrong password/key or damaged), capsule_damaged (a later segment), capsule_truncated.
  */
 export async function* decryptSegments(source, password) {
   requireCapsulePassword(password);
@@ -123,14 +177,50 @@ export async function* decryptSegments(source, password) {
     const peek = Buffer.concat(queue.chunks, queue.length);
     if (peek.length < PBENC_MAGIC.length || !peek.subarray(0, PBENC_MAGIC.length).equals(PBENC_MAGIC)) fail('capsule_not_encrypted');
     if (peek.length < PBENC_HEADER_BYTES) fail('capsule_truncated');
-    if (peek[8] !== PBENC_VERSION) fail('capsule_format_unsupported');
-    if (peek[9] !== 1 || peek[10] !== 1 || peek[11] !== 0) fail('capsule_format_unsupported');
+    const version = peek[8];
+    if (version !== PBENC_VERSION && version !== PBENC_VERSION_V2) fail('capsule_format_unsupported');
+    if (peek[9] !== 1 || peek[10] !== 1) fail('capsule_format_unsupported');
+    if (version === PBENC_VERSION && peek[11] !== 0) fail('capsule_format_unsupported');
+    const slotCount = version === PBENC_VERSION_V2 ? peek[11] : 0;
+    if (version === PBENC_VERSION_V2 && slotCount !== 1 && slotCount !== 2) fail('capsule_format_unsupported');
     const segmentBytes = peek.readUInt32BE(12);
     if (segmentBytes < PBENC_SEGMENT_MIN || segmentBytes > PBENC_SEGMENT_MAX) fail('capsule_header_invalid');
-    const header = Buffer.from(queue.take(PBENC_HEADER_BYTES));
-    const salt = header.subarray(16, 16 + CAPSULE_SALT_BYTES);
-    const prefix = header.subarray(16 + CAPSULE_SALT_BYTES, PBENC_HEADER_BYTES);
-    const key = await deriveKey(password, salt);
+
+    const totalHeaderBytes = version === PBENC_VERSION_V2
+      ? PBENC_HEADER_BYTES + PBENC_V2_PW_SLOT_BYTES + (slotCount === 2 ? PBENC_V2_MASTER_SLOT_BYTES : 0)
+      : PBENC_HEADER_BYTES;
+    await fill(totalHeaderBytes);
+    if (queue.length < totalHeaderBytes) fail('capsule_truncated');
+
+    const header = Buffer.from(queue.take(totalHeaderBytes));
+    const prefixHeader = header.subarray(0, PBENC_HEADER_BYTES);
+    const salt = prefixHeader.subarray(16, 16 + CAPSULE_SALT_BYTES);
+    const prefix = prefixHeader.subarray(16 + CAPSULE_SALT_BYTES, PBENC_HEADER_BYTES);
+
+    let key;
+    if (version === PBENC_VERSION_V2) {
+      const pwSlot = header.subarray(PBENC_HEADER_BYTES, PBENC_HEADER_BYTES + PBENC_V2_PW_SLOT_BYTES);
+      let unwrapped = null;
+      if (slotCount === 2 && RUNNER_MASTER_KEY_RE.test(password.trim())) {
+        const masterOffset = PBENC_HEADER_BYTES + PBENC_V2_PW_SLOT_BYTES;
+        const masterSalt = header.subarray(masterOffset, masterOffset + CAPSULE_SALT_BYTES);
+        const masterSlot = header.subarray(masterOffset + CAPSULE_SALT_BYTES, masterOffset + PBENC_V2_MASTER_SLOT_BYTES);
+        const masterKek = deriveMasterSlotKey(password, masterSalt);
+        try { unwrapped = unwrapCek(masterSlot, masterKek, prefixHeader, 'slot:master'); }
+        catch { unwrapped = null; }
+        finally { masterKek.fill(0); }
+      }
+      if (!unwrapped) {
+        const pwKek = await deriveKey(password, salt);
+        try { unwrapped = unwrapCek(pwSlot, pwKek, prefixHeader, 'slot:password'); }
+        catch { fail('capsule_decrypt_failed'); }
+        finally { pwKek.fill(0); }
+      }
+      key = unwrapped;
+    } else {
+      key = await deriveKey(password, salt);
+    }
+
     const unseal = (sealed, counter, last) => {
       if (sealed.length < CAPSULE_AUTH_TAG_BYTES) fail('capsule_truncated');
       const decipher = createDecipheriv(CAPSULE_CIPHER, key, nonce(prefix, counter, last), { authTagLength: CAPSULE_AUTH_TAG_BYTES });
@@ -170,12 +260,22 @@ export async function* tapBytes(source, into) {
  * Encrypt a file to a new file (must not exist). Returns the plaintext and ciphertext sizes and SHA-256 (hex).
  * Streams; never holds more than a few segments in memory.
  */
-export async function encryptFileToPbenc(inputPath, outputPath, password) {
+export async function encryptFileToPbenc(inputPath, outputPath, password, { masterKey = null } = {}) {
   requireCapsulePassword(password);
   const plain = {}, cipher = {};
-  await pipeline(Readable.from(tapBytes(encryptSegments(tapBytes(createReadStream(inputPath), plain), password), cipher)),
+  await pipeline(Readable.from(tapBytes(encryptSegments(tapBytes(createReadStream(inputPath), plain), password, { masterKey }), cipher)),
     createWriteStream(outputPath, { flags: 'wx', mode: 0o600 }));
-  return { plainBytes: plain.bytes, plainSha256: plain.sha256, bytes: cipher.bytes, sha256: cipher.sha256 };
+  return { plainBytes: plain.bytes, plainSha256: plain.sha256, bytes: cipher.bytes, sha256: cipher.sha256, masterKeyWrapped: Boolean(masterKey && RUNNER_MASTER_KEY_RE.test(masterKey.trim())) };
+}
+
+/**
+ * Cryptographically proves that a `.pbenc` file on disk can be decrypted end-to-end with the
+ * customer's initial runner master key (`pbk1_...`), returning `{ bytes, sha256 }` of the decrypted plaintext.
+ */
+export async function verifyPbencWithMasterKey(pbencPath, masterKey) {
+  const plain = {};
+  for await (const _ of tapBytes(decryptSegments(createReadStream(pbencPath), masterKey), plain)) { /* verified stream */ }
+  return { plainBytes: plain.bytes, plainSha256: plain.sha256 };
 }
 
 /** Decrypt a .pbenc file to a new file (must not exist). Returns the plaintext size and SHA-256. On failure the partial output is removed. */

@@ -45,6 +45,8 @@ import { failureOf, publicRunMode, runModeLine } from './failure-report.mjs';
 import { capsuleSource, capsuleVault, capsuleVaults, connectStorage, fetchAndOpenCapsule, isCapsuleRoute, isRestoreRoute, listCapsules, makeCapsule, publicCapsule, renewableVault, requireCapsulePasswordFor, routeWritesTarget, scheduledStorageError, scheduledUploadError } from './capsule-job.mjs';
 import { createEarlyTracker, enableExtensionsSql, EXTENSIONS_SOURCE_SQL, EXTENSIONS_TARGET_SQL, extensionsVerdict, parseExtensionReads, VECTOR_SOURCE_SQL, VECTOR_TARGET_SQL, vectorVerdict } from './early-tests.mjs';
 import { applyDestClusterParams, DEST_PARAMS_SQL, evaluateDestCapacity, evaluateDestParams, SOURCE_OBJECT_COUNT_SQL, SOURCE_STORAGE_BYTES_SQL } from './dest-params.mjs';
+import { TABLE_ROW_COUNTS_SQL } from './pg-restore-drill.mjs';
+import { buildValidationBillOfLading } from './validation-receipt.mjs';
 import { SCHEDULED_CAPSULE_ROUTE, SCHEDULED_CAPSULE_ROUTES, bundleAad, isSupportedBundleKmsKey, peekBundleVersion, kmsBundleUnwrapper, kmsBundleWrapper, openBundle, parseBundleContent, parseScheduleOption,
   readBundleObject, sealBundle, writeBundleObject } from './schedule-bundle.mjs';
 
@@ -599,6 +601,7 @@ async function applyEndpoints(job, sealed, { listSource, checkTarget, session, p
     // Storage capsules: the route, and the storage sign-in finished in the preflight (kept only in this run's memory).
     route, ...(capsuleStorage ? { capsuleStorage, ...(capsuleExtraStorages.length ? { capsuleExtraStorages } : {}), capsulePassword: sealed.capsulePassword } : {}),
     ...(sealed.restoreCapsule ? { restoreCapsule: sealed.restoreCapsule } : {}),
+    ...(sealed.restoreDrill === true ? { restoreDrill: true } : {}),
     // What a schedule bundle keeps of the customer's choices (only written with their sealed keepSignIn consent).
     // A scheduled capsule (strategy D) also keeps its storage destination (renewable credential) and the capsule password, sealed in the bundle.
     keep: { keepSignIn: sealed.keepSignIn === true, onlyChanged: sealed.onlyChanged === true, selection: sealed.rawSelection ?? null,
@@ -1365,7 +1368,19 @@ export async function runEnclaveJob({ env, getDefaultToken, getAttestationToken,
       const sourceToken = signIns ? await signIns.source.token() : null;
       // Live file counts during the capsule's Storage step: the same count-only samples as the direct copy (best effort).
       const storageSampler = createCapsuleStorageSampler({ emit: onTransfer });
-      try { made = await makeCapsule({ storage: job.capsuleStorage, extraStorages: job.capsuleExtraStorages || [], password: job.capsulePassword, fetchImpl, note, onPhase,
+      let sourceTableCounts = null;
+      if (job.restoreDrill === true && readValue && copy.source?.dbUrl) {
+        try {
+          const rawCounts = await readValue(copy.source.dbUrl, TABLE_ROW_COUNTS_SQL);
+          const lastLine = String(rawCounts || '').trim().split(/\r?\n/).filter(Boolean).pop() || '[]';
+          const parsedCounts = JSON.parse(lastLine);
+          if (Array.isArray(parsedCounts)) sourceTableCounts = parsedCounts;
+        } catch { /* best effort: drill still validates Postgres 17 restore cleanly even if source count query fails */ }
+      }
+      const mkId = runnerKey ? await runnerKeyId(runnerKey).catch(() => null) : null;
+      try { made = await makeCapsule({ storage: job.capsuleStorage, extraStorages: job.capsuleExtraStorages || [], password: job.capsulePassword,
+        masterKey: runnerKey || null, masterKeyId: mkId, restoreDrill: job.restoreDrill === true, sourceTableCounts,
+        stageDir: env.PB_STAGE_DIR || DEFAULT_STAGE_DIR, jobId, route, fetchImpl, note, onPhase,
         build: () => capsule.build({ source: { dbUrl: copy.source.dbUrl, ref: job.expectRefs.source, storageUrl: copy.source.storageUrl, storageKey: copy.source.storageKey },
           token: sourceToken, stageDir: env.PB_STAGE_DIR || DEFAULT_STAGE_DIR, cli: env.PB_SUPABASE_CLI || 'supabase', onPhase,
           options: { excludeTables: copy.excludeTables, excludeTableData: copy.excludeTableData, dumpMode: copy.dumpMode, excludeBuckets: copy.excludeBuckets,
@@ -1379,7 +1394,8 @@ export async function runEnclaveJob({ env, getDefaultToken, getAttestationToken,
         await chain;
         const result = publicJobResult({ result: { verification: 'match' }, details: { phase: 'done', storage: { objects: made.public.files },
           dumpStream: { rawBytes: made.public.databaseBytes }, storageBytes: made.public.storageBytes }, timings: { capsule: Date.now() - started } });
-        Object.assign(result, { route, targetUntouched: true, capsule: publicCapsule(made.public), runMode }, publicEdgeCounts(null));
+        Object.assign(result, { route, targetUntouched: true, capsule: publicCapsule(made.public), runMode,
+          ...(made.public.billOfLading ? { billOfLading: made.public.billOfLading } : {}) }, publicEdgeCounts(null));
         result.settings = null;
         if (early) result.earlyTests = early.snapshot();
         // The daily capsule: the sign-ins are kept (or renewed) sealed, exactly as for the other schedules.
@@ -1436,6 +1452,60 @@ export async function runEnclaveJob({ env, getDefaultToken, getAttestationToken,
           refs: job.expectRefs, stageDir: env.PB_STAGE_DIR || DEFAULT_STAGE_DIR, cli: env.PB_SUPABASE_CLI || 'supabase', secretValues: job.secretValues === true,
           onProgress: onFunctions, ...(fromCapsule ? { preload: fromCapsule.preloadFunction } : {}) });
         Object.assign(result, publicEdgeCounts(edge));
+        if (edge?.functions?.grandHash) {
+          const fnGh = edge.functions.grandHash;
+          const capBol = made?.public?.billOfLading || null;
+          result.billOfLading = capBol
+            ? buildValidationBillOfLading({
+                jobId,
+                route,
+                databaseSql: capBol.items?.find(i => i.id === 'database_sql') ? {
+                  bytes: capBol.items.find(i => i.id === 'database_sql').bytes,
+                  tables: result.rows?.tables ?? null,
+                  sourceHash: capBol.items.find(i => i.id === 'database_sql').sourceHash,
+                  verifiedHash: capBol.items.find(i => i.id === 'database_sql').verifiedHash,
+                } : null,
+                restoreDrill: made?.public?.restoreDrill || null,
+                edgeFunctions: {
+                  count: fnGh.count,
+                  fileCount: fnGh.fileCount,
+                  allEntrypointsValid: fnGh.allEntrypointsValid,
+                  sourceHash: fnGh.source,
+                  verifiedHash: fnGh.target,
+                  note: `${fnGh.count} function(s) deployed & read back from destination`,
+                },
+                storageObjects: capBol.items?.find(i => i.id === 'storage_objects') ? {
+                  count: capBol.items.find(i => i.id === 'storage_objects').count,
+                  bytes: capBol.items.find(i => i.id === 'storage_objects').bytes,
+                  sourceHash: capBol.items.find(i => i.id === 'storage_objects').sourceHash,
+                  verifiedHash: capBol.items.find(i => i.id === 'storage_objects').verifiedHash,
+                } : null,
+                encryptedCapsule: capBol.items?.find(i => i.id === 'encrypted_capsule') ? {
+                  entries: capBol.items.find(i => i.id === 'encrypted_capsule').count,
+                  bytes: capBol.items.find(i => i.id === 'encrypted_capsule').bytes,
+                  sourceHash: capBol.items.find(i => i.id === 'encrypted_capsule').sourceHash,
+                  verifiedHash: capBol.items.find(i => i.id === 'encrypted_capsule').verifiedHash,
+                } : null,
+                masterKeyUnlock: capBol.items?.find(i => i.id === 'master_key_unlock') ? {
+                  bytes: capBol.items.find(i => i.id === 'master_key_unlock').bytes,
+                  sourceHash: capBol.items.find(i => i.id === 'master_key_unlock').sourceHash,
+                  verifiedHash: capBol.items.find(i => i.id === 'master_key_unlock').verifiedHash,
+                  note: capBol.items.find(i => i.id === 'master_key_unlock').note,
+                } : null,
+              })
+            : buildValidationBillOfLading({
+                jobId,
+                route,
+                edgeFunctions: {
+                  count: fnGh.count,
+                  fileCount: fnGh.fileCount,
+                  allEntrypointsValid: fnGh.allEntrypointsValid,
+                  sourceHash: fnGh.source,
+                  verifiedHash: fnGh.target,
+                  note: `${fnGh.count} function(s) deployed & read back from destination`,
+                },
+              });
+        }
         if (!functionsComplete(edge.functions, edge.secrets)) Object.assign(result, { verification: 'fail', error: 'functions_incomplete', phase: 'functions' });
         else if (job.secretValues === true && !secretValuesComplete(edge.secretValues)) Object.assign(result, { verification: 'fail', error: 'secret_values_incomplete', phase: 'functions' });
       } catch (error) {

@@ -23,6 +23,7 @@ import { pipeline } from 'node:stream/promises';
 import { Transform } from 'node:stream';
 import { createGunzip, createGzip } from 'node:zlib';
 import { createZipWriter, openZipEntry, readZipEntryBuffer, readZipIndex, safeEntryName } from './capsule-zip.mjs';
+import { computeFunctionsGrandHash, computeStorageGrandHash } from '../enclave-job/validation-receipt.mjs';
 
 export const CAPSULE_FORMAT = 'portabase-capsule';
 export const CAPSULE_VERSION = 1;
@@ -286,22 +287,81 @@ export async function buildCapsule({ source, storage = null, functions = null, s
     await add('database/dump-info.json', zip.addBuffer('database/dump-info.json', Buffer.from(JSON.stringify({ sql, dumpMode: options.dumpMode || 'full', info: dumped ?? null }))));
     const taken = new Set();
     const objects = [];
+    const storageValidationObjects = [];
+    // Daily/frequent manifest deduplication (owner 2026-12-26): when a previous manifest is supplied,
+    // unchanged objects matching bucket+name+size+md5 are recorded in storage/index.json with `reusedFrom`
+    // so every daily backup carries a complete project manifest for full reassembly without re-storing identical blobs.
+    const prevByKey = new Map();
+    const prevCapsuleName = options.previousManifest?.capsuleName || null;
+    for (const prev of options.previousManifest?.objects || []) {
+      if (prev?.bucket && prev?.name && prev?.sha256) {
+        prevByKey.set(`${prev.bucket}/${prev.name}`, prev);
+      }
+    }
     let n = 0;
+    let reusedCount = 0;
     for (const object of index.objects) {
       n++;
+      const key = `${object.bucket}/${object.name}`;
+      const prev = prevByKey.get(key);
+      const unchanged = Boolean(
+        prev
+        && prevCapsuleName
+        && Number.isSafeInteger(object.size) && prev.size === object.size
+        && ((object.md5 && prev.md5 && object.md5 === prev.md5) || (object.sha256 && prev.sha256 && object.sha256 === prev.sha256))
+      );
+      if (unchanged && !object.file) {
+        reusedCount++;
+        const sentAt = object.sentAt || object.updatedAt || prev.sentAt || createdAt;
+        objects.push({
+          bucket: object.bucket, name: object.name, size: prev.size, mimetype: object.mimetype ?? prev.mimetype ?? null,
+          md5: prev.md5 ?? null, sha256: prev.sha256, sentAt, reusedFrom: prev.reusedFrom || prevCapsuleName, entry: null,
+        });
+        storageValidationObjects.push({
+          bucket: object.bucket, name: object.name, size: prev.size, present: true, sentAt, sha256: prev.sha256, md5: prev.md5 ?? null,
+        });
+        continue;
+      }
       if (!object.file) fail('capsule_storage_incomplete');
       const entry = storageEntryName(object, n, taken);
       taken.add(entry);
-      await add(entry, zip.addFile(entry, join(storageDir, object.file)));
+      const added = await add(entry, zip.addFile(entry, join(storageDir, object.file)));
       const { file: _f, ...rest } = object;
-      objects.push({ ...rest, entry });
+      const sentAt = object.sentAt || object.updatedAt || object.lastModified || object.createdAt || createdAt;
+      objects.push({ ...rest, entry, sentAt, sha256: added.sha256 });
+      storageValidationObjects.push({
+        bucket: object.bucket,
+        name: object.name,
+        size: added.size,
+        present: true,
+        sentAt,
+        sha256: added.sha256,
+        md5: object.md5 || null,
+      });
     }
-    const storageIndex = { schemaVersion: 1, buckets: index.buckets, objects };
+    const storageIndex = { schemaVersion: 1, manifestAt: createdAt, reusedCount, buckets: index.buckets, objects };
     await add('storage/index.json', zip.addBuffer('storage/index.json', Buffer.from(JSON.stringify(storageIndex))));
-    for (const f of fnFiles) await add(f.entry, zip.addFile(f.entry, f.path));
+    const fnFilesBySlug = new Map(fnList.map(fn => [fn.slug, []]));
+    for (const f of fnFiles) {
+      const added = await add(f.entry, zip.addFile(f.entry, f.path));
+      const parts = f.entry.split('/');
+      const slug = parts[1];
+      const rel = parts.slice(2).join('/');
+      if (fnFilesBySlug.has(slug)) fnFilesBySlug.get(slug).push({ path: rel, bytes: added.size, sha256: added.sha256 });
+    }
+    const fnValidation = computeFunctionsGrandHash(
+      fnList.map(fn => ({ slug: fn.slug, verifyJwt: fn.verifyJwt === true, files: fnFilesBySlug.get(fn.slug) || [] }))
+    );
+    const storageValidation = computeStorageGrandHash(storageValidationObjects);
     await add('functions/index.json', zip.addBuffer('functions/index.json', Buffer.from(JSON.stringify(fnList.map(fn => ({ slug: fn.slug, verifyJwt: fn.verifyJwt === true }))))));
     await add('project/secret-names.json', zip.addBuffer('project/secret-names.json', Buffer.from(JSON.stringify([...names].sort()))));
-    const manifest = { ...draft, database: { entry: 'database/backup.sql.gz', sqlBytes: sql.bytes, sqlSha256: sql.sha256, compression: 'gzip' }, entries };
+    const validation = {
+      sqlSha256: sql.sha256,
+      sqlBytes: sql.bytes,
+      functions: fnValidation,
+      storage: storageValidation,
+    };
+    const manifest = { ...draft, database: { entry: 'database/backup.sql.gz', sqlBytes: sql.bytes, sqlSha256: sql.sha256, compression: 'gzip' }, validation, entries };
     await zip.addBuffer('manifest.json', Buffer.from(JSON.stringify(manifest, null, 1)));
     const closed = await zip.close();
     // The staged pieces are no longer needed: only the zip stays until the upload and the check are done.
@@ -388,5 +448,95 @@ export async function extractFunction(path, opened, slug, dir) {
     await mkdir(join(out, '..'), { recursive: true });
     await pipeline(await openZipEntry(path, opened.byName.get(name)), createWriteStream(out, { mode: 0o600 }));
   }
+}
+
+/**
+ * Re-validates every Edge Function (all file bytes + entrypoints + verifyJwt), every Storage object
+ * (name, physical byte size, presence, date sent, and SHA-256), and the database SQL SHA-256 directly
+ * out of a verified capsule zip archive. Used to populate the Validation Bill of Lading.
+ */
+export async function verifyCapsuleContents(path, opened) {
+  // 1. Re-hash database SQL stream (gunzipped)
+  const dbEntry = opened.byName.get('database/backup.sql.gz') || fail('capsule_check_mismatch');
+  const dbHash = createHash('sha256');
+  let dbBytes = 0;
+  const gunzip = createGunzip();
+  const dbStream = await openZipEntry(path, dbEntry);
+  dbStream.pipe(gunzip);
+  for await (const chunk of gunzip) {
+    dbHash.update(chunk);
+    dbBytes += chunk.length;
+  }
+  const verifiedSqlSha256 = dbHash.digest('hex');
+
+  // 2. Re-hash all Edge Functions from the verified capsule zip
+  const fnMetaList = Array.isArray(opened.functions) ? opened.functions : [];
+  const fnEntriesForHash = [];
+  for (const fn of fnMetaList) {
+    const prefix = `functions/${fn.slug}/`;
+    const names = [...opened.byName.keys()].filter(n => n.startsWith(prefix)).sort();
+    const files = [];
+    for (const name of names) {
+      const zEntry = opened.byName.get(name);
+      const h = createHash('sha256');
+      let sz = 0;
+      for await (const chunk of await openZipEntry(path, zEntry)) { h.update(chunk); sz += chunk.length; }
+      files.push({ path: name.slice(prefix.length), bytes: sz, sha256: h.digest('hex') });
+    }
+    fnEntriesForHash.push({ slug: fn.slug, verifyJwt: fn.verifyJwt === true, files });
+  }
+  const verifiedFunctions = computeFunctionsGrandHash(fnEntriesForHash);
+
+  // 3. Validate every Storage object's name, physical byte size, presence, date sent, and SHA-256
+  const rawObjects = Array.isArray(opened.storage?.objects) ? opened.storage.objects : [];
+  const verifiedObjects = [];
+  for (const obj of rawObjects) {
+    if (!obj.entry && obj.reusedFrom && obj.sha256) {
+      verifiedObjects.push({
+        bucket: obj.bucket,
+        name: obj.name,
+        size: Number.isSafeInteger(obj.size) ? obj.size : 0,
+        present: true,
+        sentAt: obj.sentAt || obj.updatedAt || obj.createdAt || '',
+        sha256: obj.sha256,
+      });
+      continue;
+    }
+    const zEntry = opened.byName.get(obj.entry);
+    if (!zEntry) {
+      verifiedObjects.push({
+        bucket: obj.bucket, name: obj.name, size: obj.size ?? 0, present: false,
+        sentAt: obj.sentAt || obj.updatedAt || obj.createdAt || '', sha256: '',
+      });
+      continue;
+    }
+    const h = createHash('sha256');
+    let physBytes = 0;
+    for await (const chunk of await openZipEntry(path, zEntry)) { h.update(chunk); physBytes += chunk.length; }
+    const digest = h.digest('hex');
+    const sizeMatches = !Number.isSafeInteger(obj.size) || physBytes === obj.size;
+    verifiedObjects.push({
+      bucket: obj.bucket,
+      name: obj.name,
+      size: physBytes,
+      present: sizeMatches,
+      sentAt: obj.sentAt || obj.updatedAt || obj.createdAt || '',
+      sha256: digest,
+    });
+  }
+  const verifiedStorage = computeStorageGrandHash(verifiedObjects);
+
+  return {
+    sql: { bytes: dbBytes, sha256: verifiedSqlSha256 },
+    functions: verifiedFunctions,
+    storage: verifiedStorage,
+  };
+}
+
+/** Extract `database/backup.sql.gz` from an opened capsule zip to `outPath` (for the in-enclave Postgres 17 restore drill). */
+export async function extractCapsuleSqlGz(path, opened, outPath) {
+  const entry = opened.byName.get('database/backup.sql.gz') || fail('capsule_check_mismatch');
+  await pipeline(await openZipEntry(path, entry), createWriteStream(outPath, { flags: 'w', mode: 0o600 }));
+  return outPath;
 }
 

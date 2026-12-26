@@ -47,10 +47,10 @@ if (!inPath || !outPath || rest.length) {
 if (!existsSync(inPath)) { console.error('Capsule file not found.'); process.exit(2); }
 if (existsSync(outPath)) { console.error('The output file already exists; choose a new name (nothing is overwritten).'); process.exit(2); }
 try {
-  const password = process.env.STANDBYACCOUNT_CAPSULE_PASSWORD || process.env.PORTABASE_CAPSULE_PASSWORD || await readHidden('Capsule password: ');
+  const password = process.env.STANDBYACCOUNT_MASTER_KEY || process.env.STANDBYACCOUNT_CAPSULE_PASSWORD || process.env.PORTABASE_CAPSULE_PASSWORD || await readHidden('Capsule password or runner master key (pbk1_…): ');
   const { plainBytes, plainSha256 } = await decryptPbencFile(inPath, outPath, password);
   console.log(`Opened: ${outPath} (${plainBytes} bytes, SHA-256 ${plainSha256}).`);
 } catch (error) {
-  console.error(MESSAGES[error?.code] || (error?.code === 'no_terminal' ? 'No terminal for the password prompt: set STANDBYACCOUNT_CAPSULE_PASSWORD.' : 'Could not open the capsule.'));
+  console.error(MESSAGES[error?.code] || (error?.code === 'no_terminal' ? 'No terminal for the password prompt: set STANDBYACCOUNT_CAPSULE_PASSWORD or STANDBYACCOUNT_MASTER_KEY.' : 'Could not open the capsule.'));
   process.exit(1);
 }

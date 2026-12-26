@@ -13,7 +13,7 @@ This repository contains **100% of the exact source code** compiled into Standby
 npx standbyaccount --help
 ```
 
-Run backups, encrypted recovery capsules (AES-256-GCM + Argon2id), and restores directly into a blank standby Supabase project using your own Supabase Personal Access Token / database URLs and your own S3, Cloudflare R2, Dropbox, or Google Drive vault.
+Run backups, encrypted recovery capsules (AES-256-GCM + dual-key runner master key support), local Postgres 17 restore-drill validation (`standbyaccount validate-capsule <file.zip.pbenc>`) with a Grand Hash Receipt & Validation Bill of Lading, and restores directly into a blank standby Supabase project using your own Supabase Personal Access Token / database URLs and your own S3, Cloudflare R2, Dropbox, or Google Drive vault.
 
 ## 2. Reproducing & Verifying the AWS Nitro Enclave Image (PCR0)
 

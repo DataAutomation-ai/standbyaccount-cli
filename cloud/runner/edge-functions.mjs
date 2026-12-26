@@ -16,6 +16,7 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdir, readdir, readFile, rm } from 'node:fs/promises';
 import { join, relative } from 'node:path';
+import { computeFunctionsGrandHash } from '../enclave-job/validation-receipt.mjs';
 
 export const SECRET_PLACEHOLDER = 'PORTABASE-PLACEHOLDER-REPLACE-ME';
 export const MANAGEMENT_API = 'https://api.supabase.com';
@@ -218,11 +219,16 @@ export async function copyFunctions({ source, target, workDir, cli = 'supabase',
   };
   const fns = await listFunctions({ token: source.token, ref: source.ref, fetchImpl });
   const counts = { source: fns.length, deployed: 0, matched: 0, settingsMatched: 0, extraOnTarget: 0 };
-  if (!fns.length) return counts;
+  if (!fns.length) {
+    const empty = computeFunctionsGrandHash([]);
+    counts.grandHash = { source: empty.grandHash, target: empty.grandHash, equal: true, count: 0, fileCount: 0, allEntrypointsValid: true };
+    return counts;
+  }
   // Live progress for the screen (owner 2026-11-24: the row said nothing, then the copy suddenly finished): the step and how many
   // functions have passed it. Numbers only; best effort, never stops the copy.
   const report = (stage, done) => { if (onProgress) try { onProgress({ stage, done, total: fns.length }); } catch { /* best effort */ } };
   const trees = new Map();
+  const backTrees = new Map();
   let downloaded = 0;
   report('download', 0);
   try {
@@ -254,7 +260,9 @@ export async function copyFunctions({ source, target, workDir, cli = 'supabase',
       await mkdir(back, { recursive: true });
       await run({ cli, cwd: back, token: target.token, what: 'functions_verify',
         args: ['functions', 'download', fn.slug, '--project-ref', target.ref, '--use-api'] });
-      if (sameTree(trees.get(fn.slug), await hashTree(join(back, 'supabase', 'functions')))) counts.matched++;
+      const backTree = await hashTree(join(back, 'supabase', 'functions'));
+      backTrees.set(fn.slug, backTree);
+      if (sameTree(trees.get(fn.slug), backTree)) counts.matched++;
       report('verify', ++checked);
     });
     const there = await listFunctions({ token: target.token, ref: target.ref, fetchImpl });
@@ -262,6 +270,16 @@ export async function copyFunctions({ source, target, workDir, cli = 'supabase',
     for (const fn of fns) if (bySlug.get(fn.slug)?.verifyJwt === fn.verifyJwt) counts.settingsMatched++;
     const ours = new Set(fns.map(fn => fn.slug));
     counts.extraOnTarget = there.filter(fn => !ours.has(fn.slug)).length;
+    const srcGrand = computeFunctionsGrandHash(fns.map(fn => ({ slug: fn.slug, verifyJwt: fn.verifyJwt === true, files: trees.get(fn.slug) || [] })));
+    const dstGrand = computeFunctionsGrandHash(fns.map(fn => ({ slug: fn.slug, verifyJwt: bySlug.get(fn.slug)?.verifyJwt === true, files: backTrees.get(fn.slug) || [] })));
+    counts.grandHash = {
+      source: srcGrand.grandHash,
+      target: dstGrand.grandHash,
+      equal: srcGrand.grandHash === dstGrand.grandHash && srcGrand.allEntrypointsValid && dstGrand.allEntrypointsValid,
+      count: srcGrand.count,
+      fileCount: srcGrand.fileCount,
+      allEntrypointsValid: srcGrand.allEntrypointsValid && dstGrand.allEntrypointsValid,
+    };
   } finally {
     await rm(workDir, { recursive: true, force: true }).catch(() => {});
   }

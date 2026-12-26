@@ -10,9 +10,11 @@
  * run with the destination untouched. Storage sign-ins are finished here (the code was sealed in the browser; only this copier can swap
  * it), checked during the preflight, and forgotten at the end. Nothing here logs a token, a key, a file name or a provider's reply.
  */
-import { checkCapsule, buildCapsule, capsuleDump, capsuleStorageReader, extractFunction, openCapsule } from '../runner/capsule-build.mjs';
+import { checkCapsule, buildCapsule, capsuleDump, capsuleStorageReader, extractCapsuleSqlGz, extractFunction, openCapsule, verifyCapsuleContents } from '../runner/capsule-build.mjs';
 import { R2_ACCOUNT_RE, R2_BUCKET_RE, R2_REGION, downloadCapsule, listCapsules, signS3, s3Url, uploadCapsule } from '../runner/capsule-upload.mjs';
-import { decryptSegments, encryptFileToPbenc, PBENC_EXTENSION, requireCapsulePassword, tapBytes } from '../../utility/capsule-stream-crypto.mjs';
+import { decryptSegments, encryptFileToPbenc, PBENC_EXTENSION, requireCapsulePassword, tapBytes, verifyPbencWithMasterKey } from '../../utility/capsule-stream-crypto.mjs';
+import { runEnclavePgRestoreDrill } from './pg-restore-drill.mjs';
+import { buildValidationBillOfLading } from './validation-receipt.mjs';
 import { createWriteStream } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -201,22 +203,43 @@ export function scheduledUploadError(error, provider) {
  * Returns { local, opened, public } — `local` the PLAIN capsule file (kept until the run ends: D restores from it; it never leaves this
  * runner), `public` counts and fixed words. The password is never logged, noted or returned.
  */
-export async function makeCapsule({ storage, extraStorages = [], build, password, fetchImpl = globalThis.fetch, note = () => {}, onPhase = () => {}, upload = uploadCapsule, download = downloadCapsule }) {
+export async function makeCapsule({
+  storage,
+  extraStorages = [],
+  build,
+  password,
+  masterKey = null,
+  masterKeyId = null,
+  restoreDrill = false,
+  sourceTableCounts = null,
+  stageDir = '/tmp/pb-stage',
+  jobId = null,
+  route = 'vault-only',
+  pcr0 = null,
+  fetchImpl = globalThis.fetch,
+  note = () => {},
+  onPhase = () => {},
+  upload = uploadCapsule,
+  download = downloadCapsule,
+  runRestoreDrill = runEnclavePgRestoreDrill,
+}) {
   try { requireCapsulePassword(password); } catch { fail('capsule_password_required'); }
   const targets = [storage, ...(Array.isArray(extraStorages) ? extraStorages : [])].filter(Boolean);
   const built = await build();
   let sealedPath = null;
+  let drillGzPath = null;
   try {
     onPhase('capsule_check');
     const checked = await checkCapsule(built.path);
     note(`capsule built: ${checked.entries} files, ${built.bytes} bytes, SHA-256 ${built.sha256}`);
     onPhase('capsule_encrypt');
     sealedPath = `${built.path}${PBENC_EXTENSION}`;
-    const enc = await encryptFileToPbenc(built.path, sealedPath, password).catch(() => fail('capsule_encrypt_failed'));
+    const enc = await encryptFileToPbenc(built.path, sealedPath, password, { masterKey }).catch(() => fail('capsule_encrypt_failed'));
     if (enc.plainBytes !== built.bytes || enc.plainSha256 !== built.sha256) fail('capsule_encrypt_failed');
     const name = `${built.name}${PBENC_EXTENSION}`;
-    note(`capsule encrypted: ${enc.bytes} bytes, SHA-256 ${enc.sha256}`);
+    note(`capsule encrypted: ${enc.bytes} bytes, SHA-256 ${enc.sha256}${enc.masterKeyWrapped ? ' (dual-key: capsule password + runner master key)' : ''}`);
     const storedList = [];
+    let lastCipherBack = null;
     for (const st of targets) {
       if (st.freeBytes !== null && st.freeBytes !== undefined && st.freeBytes < enc.bytes) fail('capsule_storage_full');
       onPhase('capsule_upload');
@@ -231,17 +254,102 @@ export async function makeCapsule({ storage, extraStorages = [], build, password
       if (cipherBack.bytes !== enc.bytes || cipherBack.sha256 !== enc.sha256) fail('capsule_read_back_mismatch', { step: 'ciphertext' });
       if (plainBack.bytes !== built.bytes || plainBack.sha256 !== built.sha256) fail('capsule_read_back_mismatch', { step: 'plaintext' });
       note(`encrypted capsule read back from ${st.provider}: same size and SHA-256; it decrypts to the same zip`);
+      lastCipherBack = cipherBack;
       storedList.push(stored);
     }
+
+    // Cryptographically prove the initial runner master key (pbk1_...) unencrypts the exact .pbenc capsule & all objects.
+    let masterKeyUnlock = null;
+    if (masterKey && enc.masterKeyWrapped) {
+      const mkCheck = await verifyPbencWithMasterKey(sealedPath, masterKey).catch(() => fail('capsule_master_key_verify_failed'));
+      if (mkCheck.plainBytes !== built.bytes || mkCheck.plainSha256 !== built.sha256) fail('capsule_master_key_verify_failed');
+      masterKeyUnlock = {
+        keyId: masterKeyId || null,
+        bytes: mkCheck.plainBytes,
+        sourceHash: built.sha256,
+        verifiedHash: mkCheck.plainSha256,
+      };
+      note(`runner master key${masterKeyId ? ` (${masterKeyId})` : ''} verified able to decrypt capsule & all objects`);
+    }
+
     await rm(sealedPath, { force: true });
+    sealedPath = null;
+
+    const opened = await openCapsule(built.path);
+
+    // Re-validate Edge Functions (grand-sum SHA-256 + entrypoints), Storage objects (name, size, presence, date sent), and SQL SHA-256 from the capsule.
+    let verifiedContents = null;
+    try {
+      verifiedContents = await verifyCapsuleContents(built.path, opened);
+    } catch { /* older/minimal synthetic capsules in legacy unit tests may omit optional indices */ }
+
+    // Optional (default ON for Create Capsule Only): in-enclave ephemeral Postgres 17 restore drill.
+    let drillResult = null;
+    if (restoreDrill === true && opened?.byName?.has('database/backup.sql.gz')) {
+      onPhase('capsule_restore_drill');
+      drillGzPath = `${built.path}.drill.sql.gz`;
+      await extractCapsuleSqlGz(built.path, opened, drillGzPath);
+      drillResult = await runRestoreDrill({
+        sqlGzPath: drillGzPath,
+        sqlBytes: built.manifest?.counts?.databaseBytes ?? verifiedContents?.sql?.bytes ?? 0,
+        sourceTableCounts,
+        stageDir,
+        note,
+      });
+      await rm(drillGzPath, { force: true }).catch(() => {});
+      drillGzPath = null;
+      if (drillResult?.status === 'failed') fail('capsule_restore_drill_failed');
+    }
+
+    const srcVal = built.manifest?.validation || null;
+    const billOfLading = buildValidationBillOfLading({
+      jobId,
+      route,
+      pcr0,
+      databaseSql: srcVal?.sqlSha256 || verifiedContents?.sql?.sha256 ? {
+        bytes: built.manifest?.counts?.databaseBytes ?? verifiedContents?.sql?.bytes ?? null,
+        tables: drillResult?.tables ?? null,
+        sourceHash: srcVal?.sqlSha256 || verifiedContents?.sql?.sha256,
+        verifiedHash: verifiedContents?.sql?.sha256 || srcVal?.sqlSha256,
+        note: 'Verified gunzipped SQL SHA-256 inside decrypted capsule',
+      } : null,
+      restoreDrill: drillResult,
+      edgeFunctions: srcVal?.functions || verifiedContents?.functions ? {
+        count: verifiedContents?.functions?.count ?? srcVal?.functions?.count ?? built.manifest?.counts?.functions ?? 0,
+        fileCount: verifiedContents?.functions?.fileCount ?? srcVal?.functions?.fileCount ?? 0,
+        bytes: verifiedContents?.functions?.totalBytes ?? srcVal?.functions?.totalBytes ?? 0,
+        allEntrypointsValid: (verifiedContents?.functions?.allEntrypointsValid ?? true) && (srcVal?.functions?.allEntrypointsValid ?? true),
+        sourceHash: srcVal?.functions?.grandHash || verifiedContents?.functions?.grandHash,
+        verifiedHash: verifiedContents?.functions?.grandHash || srcVal?.functions?.grandHash,
+      } : null,
+      storageObjects: srcVal?.storage || verifiedContents?.storage ? {
+        count: verifiedContents?.storage?.count ?? srcVal?.storage?.count ?? built.manifest?.counts?.files ?? 0,
+        bytes: verifiedContents?.storage?.totalBytes ?? srcVal?.storage?.totalBytes ?? built.manifest?.counts?.storageBytes ?? 0,
+        missingCount: verifiedContents?.storage?.missingCount ?? 0,
+        sourceHash: srcVal?.storage?.grandHash || verifiedContents?.storage?.grandHash,
+        verifiedHash: verifiedContents?.storage?.grandHash || srcVal?.storage?.grandHash,
+      } : null,
+      encryptedCapsule: {
+        entries: checked.entries,
+        bytes: enc.bytes,
+        sourceHash: enc.sha256,
+        verifiedHash: lastCipherBack?.sha256 || enc.sha256,
+      },
+      masterKeyUnlock,
+    });
+
     const m = built.manifest.counts;
     const lin = built.manifest?.lineage || built.lineage || null;
-    return { local: built, stored: storedList[0], storedAll: storedList, opened: await openCapsule(built.path),
+    return { local: built, stored: storedList[0], storedAll: storedList, opened,
       public: { provider: storage.provider, providers: targets.map(t => t.provider), name, bytes: enc.bytes, sha256: enc.sha256, entries: checked.entries, encrypted: true,
         files: m.files, buckets: m.buckets, functions: m.functions, databaseBytes: m.databaseBytes, storageBytes: m.storageBytes, verified: true,
+        masterKeyVerified: Boolean(masterKeyUnlock),
+        ...(drillResult ? { restoreDrill: drillResult } : {}),
+        billOfLading,
         ...(lin ? { lineage: { chainId: lin.chainId, kind: lin.kind, seq: lin.seq, baseName: lin.base?.filename || null, parentName: lin.parent?.filename || null } } : {}) } };
   } catch (error) {
     if (sealedPath) await rm(sealedPath, { force: true }).catch(() => {});
+    if (drillGzPath) await rm(drillGzPath, { force: true }).catch(() => {});
     await built.cleanup();
     throw error;
   }

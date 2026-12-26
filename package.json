@@ -27,7 +27,7 @@
   },
   "scripts": {
     "standbyaccount": "node utility/portabase.mjs",
-    "test": "node --test tests/nitro-envelope.test.mjs tests/nitro-kms-policy.test.mjs tests/nitro-libs.test.mjs tests/nitro-real-document.test.mjs tests/nitro-runtime.test.mjs"
+    "test": "node --test tests/nitro-envelope.test.mjs tests/nitro-kms-policy.test.mjs tests/nitro-libs.test.mjs tests/nitro-real-document.test.mjs tests/nitro-runtime.test.mjs tests/validation-receipt.test.mjs tests/pg-restore-drill.test.mjs"
   },
   "dependencies": {
     "@aws-sdk/client-cloudwatch-logs": "^3.1102.0",

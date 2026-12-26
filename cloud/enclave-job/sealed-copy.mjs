@@ -164,7 +164,7 @@ export function parseSealedCopy(secrets) {
   if (!isObject(secrets)) fail('invalid_sealed_copy');
   onlyKeys(secrets, [
     'v', 'source', 'target', 'sourceRef', 'targetRef', 'allowOverwrite', 'onlyChanged', 'selection', 'keepSignIn', 'pick', 'confirm', 'secretValues',
-    'route', 'vaultDestinations', 'toleratePartialFailure', 'scrubTarget', 'dumpMode', 'dumpTimeoutMin', 'emailCertificate', 'autoExtensions', 'capsulePassword', 'restoreCapsule',
+    'route', 'vaultDestinations', 'toleratePartialFailure', 'scrubTarget', 'dumpMode', 'dumpTimeoutMin', 'emailCertificate', 'autoExtensions', 'capsulePassword', 'restoreCapsule', 'restoreDrill',
   ], 'invalid_sealed_copy');
   if (secrets.v !== 1 && secrets.v !== 2) fail('invalid_sealed_copy');
   // Multi-route write paths: direct (default), vault-only (no secondary Supabase), vault-to-supabase (two-stage), or capsule-restore.
@@ -189,6 +189,9 @@ export function parseSealedCopy(secrets) {
   if (dumpMode === 'data-only' || parseSelection(secrets.selection).dumpMode === 'data-only') fail('data_only_not_available');
   if (secrets.emailCertificate !== undefined && typeof secrets.emailCertificate !== 'boolean') fail('invalid_sealed_copy');
   const emailCertificate = secrets.emailCertificate === true;
+  // In-enclave Postgres 17 Restore Drill (owner 2026-12-26): default ON for Create Capsule Only (`vault-only`), opt-in otherwise.
+  if (secrets.restoreDrill !== undefined && typeof secrets.restoreDrill !== 'boolean') fail('invalid_sealed_copy');
+  const restoreDrill = secrets.restoreDrill === undefined ? route === 'vault-only' : secrets.restoreDrill === true;
   // "Auto-Enable Required Database Extensions in Destination" (owner 2026-11-24): the customer's sealed choice, on by default on the page.
   if (secrets.autoExtensions !== undefined && typeof secrets.autoExtensions !== 'boolean') fail('invalid_sealed_copy');
   // Object picker (docs/OBJECT-PICKER-PLAN.md): the customer picks inside this copier instead of sending rules.
@@ -222,6 +225,7 @@ export function parseSealedCopy(secrets) {
     ...(dumpTimeoutMin !== undefined ? { dumpTimeoutMin } : {}),
     ...(restoreCapsule ? { restoreCapsule } : {}),
     ...(emailCertificate ? { emailCertificate: true } : {}),
+    ...(restoreDrill ? { restoreDrill: true } : {}),
     ...(secrets.autoExtensions === true ? { autoExtensions: true } : {}),
   };
   // v2: live Supabase sign-ins (one-time code + PKCE verifier per side), finished inside the copier.

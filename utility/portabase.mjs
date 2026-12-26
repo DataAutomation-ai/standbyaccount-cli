@@ -151,6 +151,7 @@ import {
   runOpenCapsuleCommand,
   runListCapsulesCommand,
   runRestoreCapsuleCommand,
+  runValidateCapsuleCommand,
 } from './cli-parity.mjs';
 import { copyVaultSecrets } from '../cloud/runner/vault-secrets.mjs';
 
@@ -4626,8 +4627,10 @@ Commands:
                       --only-changed, --archive, --exclude-tables, --exclude-buckets,
                       --copy-secret-values, --no-vault, --no-functions, --no-settings)
   copy-vault          Copy Supabase Vault secrets natively (vault.decrypted_secrets -> vault.create_secret)
-  open-capsule        Decrypt & verify a .pbenc segmented AES-256-GCM capsule:
+  open-capsule        Decrypt & verify a .pbenc segmented AES-256-GCM capsule (password or pbk1_ master key):
                       standbyaccount open-capsule <file.zip.pbenc> <out.zip>
+  validate-capsule    Verify a .zip or .pbenc capsule with local Postgres 17 restore drill + Edge Functions & Storage Grand Hash Bill of Lading:
+                      standbyaccount validate-capsule <file.zip|file.zip.pbenc> [--no-restore-drill] [--pg-bin-dir <dir>] [--bill-of-lading <out.json|.txt>] [--json]
   list-capsules       List saved .pbenc capsules newest-first from S3, Cloudflare R2, Dropbox, or Google Drive:
                       standbyaccount list-capsules --provider s3|r2|dropbox|google-drive [--bucket ...] [--account-id ...]
   restore-capsule     Download, decrypt & verify a saved .pbenc capsule from S3, R2, Dropbox, or Google Drive:
@@ -4848,6 +4851,16 @@ if (isEntryPoint) {
     else if (command === 'open-capsule') {
       const res = await runOpenCapsuleCommand({ inPath: argv[1], outPath: argv[2] });
       console.log(`Opened: ${res.outPath} (${res.plainBytes} bytes, SHA-256 ${res.plainSha256}).`);
+    }
+    else if (command === 'validate-capsule') {
+      const res = await runValidateCapsuleCommand({
+        inPath: argv[1],
+        restoreDrill: !hasFlag('no-restore-drill'),
+        pgBinDir: flag('pg-bin-dir', '') || undefined,
+        billOfLadingOut: flag('bill-of-lading', ''),
+      });
+      console.log(hasFlag('json') ? JSON.stringify(res.billOfLading, null, 2) : res.text);
+      if (!res.ok) process.exitCode = 1;
     }
     else if (command === 'list-capsules') {
       const res = await runListCapsulesCommand({

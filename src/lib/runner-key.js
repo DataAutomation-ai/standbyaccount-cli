@@ -103,7 +103,7 @@ export function validRunLog(blob) {
     && blob.ciphertext.length <= MAX_LOG_CIPHERTEXT);
 }
 
-/** The statement shown with a new key (owner wording, 2026-11-09). */
-export const RUNNER_KEY_STATEMENT = 'This is your StandbyAccount.com encrypted run-log key. It decrypts your private run log and manifest (table names and counts). '
-  + 'It is NOT needed for your Supabase database or your .pbenc capsules (capsules use your own capsule password). '
+/** The statement shown with a new key (updated 2026-12-26: master key also unlocks all .pbenc capsules & objects). */
+export const RUNNER_KEY_STATEMENT = 'This is your StandbyAccount.com Runner Master Key — NEVER LOSE IT. '
+  + 'It decrypts your private run logs, manifests, AND acts as your universal master recovery key to unencrypt all of your .pbenc capsules and stored objects. '
   + 'StandbyAccount.com does not keep a copy and cannot recover it.';

@@ -29,7 +29,13 @@ RUN set -eux; \
   echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.gpg] https://apt.postgresql.org/pub/repos/apt bookworm-pgdg main" \
     > /etc/apt/sources.list.d/pgdg.list; \
   apt-get update; \
-  apt-get install -y --no-install-recommends postgresql-client-17; \
+  apt-get install -y --no-install-recommends \
+    postgresql-client-17 \
+    postgresql-17 \
+    postgresql-17-pgvector \
+    postgresql-17-postgis-3 \
+    postgresql-17-cron; \
+  rm -rf /var/lib/postgresql/17/main /etc/postgresql/17/main; \
   curl -fsSL "https://github.com/supabase/cli/releases/download/v${SUPABASE_CLI_VERSION}/supabase_${SUPABASE_CLI_VERSION}_linux_amd64.tar.gz" -o /tmp/supabase.tgz; \
   echo "${SUPABASE_CLI_SHA256}  /tmp/supabase.tgz" | sha256sum -c -; \
   tar -xzf /tmp/supabase.tgz -C /usr/local/bin supabase supabase-go; \
