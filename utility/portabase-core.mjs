@@ -574,9 +574,12 @@ export function validateExcludeBuckets(value) {
   return entries;
 }
 
-/** Builds the pg_dump argv fragment that skips row data (but not DDL) for the given schema.table entries. */
+/**
+ * Builds the pg_dump argv fragment that skips row data (but not DDL) for the given schema.table entries.
+ * Names are quoted: pg_dump lowercases an unquoted pattern, so `public.Logs` would match nothing.
+ */
 export function buildExcludeTableDataArgs(excludeTables = []) {
-  return excludeTables.map(table => `--exclude-table-data=${table}`);
+  return excludeTables.map(table => `--exclude-table-data=${table.split('.').map(name => `"${name}"`).join('.')}`);
 }
 
 /** Filters a Storage bucket list (each needing an `id`) down to the ones NOT in excludeBucketIds. */

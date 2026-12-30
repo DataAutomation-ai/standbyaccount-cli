@@ -11,7 +11,8 @@
  * Error codes never contain values.
  */
 import { validateAwsS3Credentials } from '../runner/storage-oauth.mjs';
-import { r2CapsuleVault } from './capsule-job.mjs';
+import { b2CapsuleVault, r2CapsuleVault } from './capsule-job.mjs';
+import { checkSavedSelfHost } from '../runner/selfhost/provision.mjs';
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { parseSelection } from '../../src/lib/copy-selection.js';
 import { isRunnerKey } from '../../src/lib/runner-key.js';
@@ -28,7 +29,7 @@ export const BUNDLE_VERSIONS = Object.freeze([1, 2]);
 export const SCHEDULED_CAPSULE_ROUTE = 'vault-to-supabase';
 /** Both capsule schedules: capsule then destination, and capsule only (no destination project at all). */
 export const SCHEDULED_CAPSULE_ROUTES = Object.freeze([SCHEDULED_CAPSULE_ROUTE, 'vault-only']);
-export const SCHEDULED_CAPSULE_STORAGE = Object.freeze(['standby-s3', 'dropbox', 'google-drive', 's3', 'r2']);
+export const SCHEDULED_CAPSULE_STORAGE = Object.freeze(['standby-s3', 'dropbox', 'google-drive', 's3', 'r2', 'b2']);
 const fail = code => { throw Object.assign(new Error(code), { code }); };
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const onlyKeys = (value, keys, code) => { if (Object.keys(value).some(k => !keys.includes(k))) fail(code); };
@@ -109,6 +110,11 @@ export function parseCapsuleContent(c) {
     let r2; try { r2 = r2CapsuleVault(v); } catch { fail('schedule_bundle_invalid'); }
     return { route: c.route, password: c.password, vault: { provider: 'r2', accountId: r2.accountId, bucket: r2.bucket, accessKeyId: r2.accessKeyId, secretAccessKey: r2.secretAccessKey } };
   }
+  if (v.provider === 'b2') {
+    onlyKeys(v, ['provider', 'region', 'bucket', 'accessKeyId', 'secretAccessKey'], 'schedule_bundle_invalid');
+    try { b2CapsuleVault(v); } catch { fail('schedule_bundle_invalid'); }
+    return { route: c.route, password: c.password, vault: { ...v } };
+  }
   onlyKeys(v, ['provider', 'authMode', 'bucket', 'region', 'prefix', 'accessKeyId', 'secretAccessKey'], 'schedule_bundle_invalid');
   let checked;
   try { checked = validateAwsS3Credentials(v); } catch { fail('schedule_bundle_invalid'); }
@@ -130,16 +136,18 @@ export function parseBundleContent(content, { scheduleId, refs }) {
     : PAT_RE.test(v.pat || '') ? { pat: v.pat } : null);
   if (!isObject(s) || !side(s.source)) fail('schedule_bundle_invalid');
   const sameAs = isObject(s.target) && s.target.sameAs === 'source' && Object.keys(s.target).length === 1;
+  // A sync to the customer's own server keeps that server's login instead of a Supabase sign-in.
+  const selfHost = isObject(s.target) && Object.keys(s.target).length === 1 && s.target.selfHost !== undefined ? checkSavedSelfHost(s.target.selfHost) : null;
   const capsule = content.v === 2 ? parseCapsuleContent(content.capsule) : null;
   // Capsule only keeps no destination sign-in and names no destination; every other schedule needs both.
   const sourceOnly = capsule?.route === 'vault-only';
-  if (sourceOnly ? s.target !== null || refs.target !== null : refs.target === null || (!sameAs && !side(s.target))) fail('schedule_bundle_invalid');
+  if (sourceOnly ? s.target !== null || refs.target !== null : refs.target === null || (!sameAs && !selfHost && !side(s.target))) fail('schedule_bundle_invalid');
   if (!isRunnerKey(content.runnerKey) || typeof content.onlyChanged !== 'boolean') fail('schedule_bundle_invalid');
   let selection;
   try { selection = parseSelection(content.selection ?? undefined); } catch { fail('schedule_bundle_invalid'); }
   return {
     version: content.v, capsule,
-    signIn: { source: side(s.source), target: sourceOnly ? null : sameAs ? { sameAs: 'source' } : side(s.target) },
+    signIn: { source: side(s.source), target: sourceOnly ? null : selfHost ? { selfHost } : sameAs ? { sameAs: 'source' } : side(s.target) },
     runnerKey: content.runnerKey, onlyChanged: content.onlyChanged, selection, rawSelection: content.selection ?? null,
   };
 }

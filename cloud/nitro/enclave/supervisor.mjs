@@ -24,6 +24,7 @@ import { awaitPick, postInventory, postReply, postRunLog, receiveSecrets } from 
 import { dumpDatabase, readSourceValue, runFanoutCopy, writeTargetExtensions } from '../../runner/fanout-copy.mjs';
 import { createStorageReader, stageStorage } from '../../runner/fanout-storage.mjs';
 import { listFunctions, listSecrets, runCli } from '../../runner/edge-functions.mjs';
+import { provisionSelfHost, reopenSelfHost } from '../../runner/selfhost/provision.mjs';
 import { exchangeRunnerStorageOAuth, fetchStorageVaultQuota, refreshRunnerStorageOAuth } from '../../runner/storage-oauth.mjs';
 import { buildCapsule } from '../../runner/capsule-build.mjs';
 import { pinSessionDefaults, sessionIdentity, supabaseCaFromEnv } from '../../../netlify/shared/copy-db.mjs';
@@ -179,6 +180,8 @@ export async function runSupervisor({
     checkTarget: async dbUrl => JSON.parse(await readSourceValue(dbUrl, TARGET_BLANK_SQL)),
     readValue: readSourceValue,
     writeExtensions: writeTargetExtensions,
+    provision: provisionSelfHost,
+    reopen: reopenSelfHost,
     capsule: {
       exchange: exchangeRunnerStorageOAuth,
       refresh: refreshRunnerStorageOAuth,

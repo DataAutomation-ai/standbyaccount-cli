@@ -6,6 +6,8 @@
  * Everything here runs inside the copier. Error codes never contain values.
  */
 import { supabaseDbRef, supabaseEndpoint } from './job.mjs';
+import { b2CapsuleVault } from './capsule-job.mjs';
+import { checkSelfHost } from '../../src/lib/self-host.js';
 import { CAPSULE_PASSPHRASE_MIN_LENGTH } from '../../utility/capsule-kdf.mjs';
 import { MANAGED_SCHEMAS, parseSelection } from '../../src/lib/copy-selection.js';
 import { RUNNER_OAUTH_STORAGE_PROVIDERS, validateAwsS3Credentials, validateCloudflareR2Credentials, validateGcsCredentials } from '../runner/storage-oauth.mjs';
@@ -123,6 +125,11 @@ export function parseVaultDestination(entry) {
       fail('invalid_vault_destination');
     }
   }
+  if (provider === 'b2') {
+    onlyKeys(entry, ['provider', 'region', 'bucket', 'accessKeyId', 'secretAccessKey'], 'invalid_vault_destination');
+    try { b2CapsuleVault(entry); } catch { fail('invalid_vault_destination'); }
+    return { ...entry };
+  }
   if (provider === 'gcs') {
     onlyKeys(entry, ['provider', 'authMode', 'bucket', 'prefix', 'endpoint', 'accessKeyId', 'secretAccessKey', 'projectId', 'clientEmail', 'serviceAccountJson'], 'invalid_vault_destination');
     try {
@@ -164,7 +171,7 @@ export function parseSealedCopy(secrets) {
   if (!isObject(secrets)) fail('invalid_sealed_copy');
   onlyKeys(secrets, [
     'v', 'source', 'target', 'sourceRef', 'targetRef', 'allowOverwrite', 'onlyChanged', 'selection', 'keepSignIn', 'pick', 'confirm', 'secretValues',
-    'route', 'vaultDestinations', 'toleratePartialFailure', 'scrubTarget', 'dumpMode', 'dumpTimeoutMin', 'emailCertificate', 'autoExtensions', 'capsulePassword', 'restoreCapsule', 'restoreDrill',
+    'route', 'vaultDestinations', 'toleratePartialFailure', 'scrubTarget', 'dumpMode', 'dumpTimeoutMin', 'emailCertificate', 'autoExtensions', 'capsulePassword', 'restoreCapsule', 'restoreDrill', 'selfHost',
   ], 'invalid_sealed_copy');
   if (secrets.v !== 1 && secrets.v !== 2) fail('invalid_sealed_copy');
   // Multi-route write paths: direct (default), vault-only (no secondary Supabase), vault-to-supabase (two-stage), or capsule-restore.
@@ -228,6 +235,15 @@ export function parseSealedCopy(secrets) {
     ...(restoreDrill ? { restoreDrill: true } : {}),
     ...(secrets.autoExtensions === true ? { autoExtensions: true } : {}),
   };
+  // Self-hosted destination: the runner creates the server itself, so there is no destination sign-in and nothing to overwrite.
+  if (secrets.selfHost !== undefined) {
+    const checked = checkSelfHost(secrets.selfHost);
+    if (!checked.ok || secrets.v !== 2 || !['direct', 'vault-to-supabase'].includes(route)) fail('invalid_selfhost');
+    if (secrets.target !== undefined || confirm || secrets.secretValues === true || secrets.allowOverwrite === true || scrubTarget) fail('invalid_selfhost');
+    if (secrets.targetRef !== undefined && secrets.targetRef !== checked.value.ref) fail('sealed_project_mismatch');
+    return { signIn: { source: parseSignInSide(secrets.source, 'source'), target: null }, selfHost: checked.value, allowOverwrite: false, onlyChanged,
+      selection: parseSelection(secrets.selection), keepSignIn: secrets.keepSignIn === true, rawSelection: secrets.selection ?? null, pick, confirm: false, secretValues: false, ...extra };
+  }
   // v2: live Supabase sign-ins (one-time code + PKCE verifier per side), finished inside the copier.
   if (secrets.v === 2) {
     const sourceSignIn = route === 'capsule-restore' && !secrets.source ? null : parseSignInSide(secrets.source, 'source');

@@ -23,6 +23,7 @@
 import { runPing } from './ping.mjs';
 import { answerLookup, parseLookup } from './lookups.mjs';
 import { finishSignIn, rescueSession } from './signin-copy.mjs';
+import { runnerIdentity } from '../runner/selfhost/provision.mjs';
 import { assertTargetWritable, copyMarker, destinationReport, parseOAuthClient, parseSealedCopy, parseSignInSide, resolveSelection, SOURCE_SIZE_SQL, TARGET_PEEK_SQL } from './sealed-copy.mjs';
 import { buildInventory, parsePickPayload, PICK_WAIT_MS } from '../../src/lib/object-picker.js';
 import { sealToEnclave } from '../../src/lib/key-handoff.js';
@@ -380,7 +381,7 @@ export function sealedAttestedJob(jobId, refs) {
  * Fill a sealed job from what the customer sealed: endpoints, the overwrite choice (bound to the destination's
  * own ref), and the exclusion rules resolved against the source's real tables and buckets.
  */
-export async function applySealedCopy(job, secrets, { listSource, checkTarget, resolveSignIn = null, earlySignIns = null, pick = null, inspect = null, onTest = null, peek = null, vector = null, extensions = null, destCapacity = null, destParams = null, storage = null }) {
+export async function applySealedCopy(job, secrets, { listSource, checkTarget, resolveSignIn = null, earlySignIns = null, pick = null, inspect = null, onTest = null, peek = null, vector = null, extensions = null, destCapacity = null, destParams = null, storage = null, selfHost = null }) {
   const sealed = parseSealedCopy(secrets);
   // Storage capsules (owner 2026-11-24, strategies B, C and D): refused before anything is read when this copier cannot store one
   // (no storage connector given) or the page sent no single supported storage place. Any other route is refused as before.
@@ -412,24 +413,43 @@ export async function applySealedCopy(job, secrets, { listSource, checkTarget, r
     const effSource = pinnedSrc || sealed.sourceRef || null;
     const route = sealed.route || 'direct';
     const sourceOnly = route === 'vault-only' && !sides.target;
-    const effTarget = sourceOnly ? null : pinnedDst || sealed.targetRef || null;
+    const effTarget = sourceOnly ? null : pinnedDst || sealed.targetRef || sealed.selfHost?.ref || null;
+    if (sealed.selfHost) {
+      if (!selfHost) fail('selfhost_unavailable');
+      if (effTarget !== sealed.selfHost.ref) fail('sealed_project_mismatch');
+    }
     if (route !== 'capsule-restore' && !effSource) fail('invalid_sealed_copy');
     if (route !== 'vault-only' && !effTarget) fail('invalid_sealed_copy');
     if (effSource && effTarget && effSource === effTarget) fail('target_is_source');
     const effRefs = { source: effSource, target: effTarget };
     const jobWithRefs = { ...job, expectRefs: effRefs };
     // An OAuth client is needed only to finish a live sign-in; Personal Access Tokens need none.
-    const allPat = sides.source?.pat !== undefined && (sourceOnly || sides.target?.pat !== undefined || sides.target?.sameAs === 'source');
+    const allPat = sides.source?.pat !== undefined && (sourceOnly || sealed.selfHost || sides.target?.pat !== undefined || sides.target?.sameAs === 'source');
     if ((!job.oauth && !allPat) || !resolveSignIn || !job.expectRefs) fail('signin_unavailable');
-    const resolved = await resolveSignIn({ sides, refs: effRefs, client: job.oauth, targetClient: job.oauthTarget });
+    const resolved = await resolveSignIn({ sides, refs: sealed.selfHost ? { source: effSource, target: null } : effRefs, client: job.oauth, targetClient: job.oauthTarget });
     session = resolved.session;
     try {
       sealed.source = supabaseEndpoint({ dbUrl: resolved.source.dbUrl, supabaseUrl: resolved.source.supabaseUrl, serviceRoleKey: resolved.source.serviceRoleKey }, 'source');
       sealed.target = resolved.target ? supabaseEndpoint({ dbUrl: resolved.target.dbUrl, supabaseUrl: resolved.target.supabaseUrl, serviceRoleKey: resolved.target.serviceRoleKey }, 'target') : null;
+      if (sealed.selfHost) {
+        // The source is proven readable before a server is paid for.
+        const host = await selfHost({ config: sealed.selfHost, sourceDbUrl: sealed.source.dbUrl });
+        sealed.target = host.endpoint;
+        session = withSelfHost(session, host);
+      }
       return await applyEndpoints(jobWithRefs, sealed, { listSource, checkTarget, session, pick, inspect, onTest, peek, vector, extensions, destParams, storage });
     } catch (error) { await session.close(); throw error; }
   }
   return applyEndpoints(job, sealed, { listSource, checkTarget, session, pick, inspect, onTest, peek, vector, extensions, destParams, storage });
+}
+
+/** The source's session plus the new server: its password never changes, and closing also ends the runner's access to it. */
+export function withSelfHost(session, host) {
+  return { ...session, selfHost: host, signIns: session.signIns, preflight: session.preflight,
+    /** A schedule keeps the source sign-in and this server's own login. */
+    refreshTokens() { const kept = session.refreshTokens?.(); return kept?.source ? { source: kept.source, target: { selfHost: host.saved() } } : null; },
+    async renew() { const next = await session.renew(); return next?.source ? { source: next.source, target: host.password } : null; },
+    async close() { try { await host.finish(); } finally { await session.close(); } } };
 }
 
 async function applyEndpoints(job, sealed, { listSource, checkTarget, session, pick = null, inspect = null, onTest = null, peek = null, vector = null, extensions = null, destParams = null, storage = null }) {
@@ -619,20 +639,24 @@ async function applyEndpoints(job, sealed, { listSource, checkTarget, session, p
  * If the copy cannot go ahead after the tokens were refreshed, the new tokens are saved first (`saveBundle`), because
  * Supabase may already have retired the old ones.
  */
-export async function applyScheduledCopy(job, content, { listSource, checkTarget, resolveSignIn, saveBundle, storage = null }) {
+export async function applyScheduledCopy(job, content, { listSource, checkTarget, resolveSignIn, saveBundle, storage = null, reopenHost = null }) {
   if (!resolveSignIn) fail('signin_unavailable');
+  const saved = content.signIn.target?.selfHost || null;
+  if (saved && !reopenHost) fail('selfhost_unavailable');
   let resolved;
-  try { resolved = await resolveSignIn({ sides: content.signIn, refs: job.expectRefs, client: job.oauth, targetClient: job.oauthTarget }); } catch (error) {
+  try { resolved = await resolveSignIn({ sides: saved ? { source: content.signIn.source, target: null } : content.signIn, refs: saved ? { source: job.expectRefs.source, target: null } : job.expectRefs, client: job.oauth, targetClient: job.oauthTarget }); } catch (error) {
     // A sign-in was renewed, then the setup failed: save the new refresh tokens (old ones for any side not renewed). Never masks the error.
     const rescue = rescueSession(content.signIn, error);
     if (rescue) await Promise.resolve().then(() => saveBundle(rescue)).catch(() => {});
     throw error;
   }
-  const session = resolved.session;
+  const host = saved ? reopenHost({ ref: job.expectRefs.target, saved }) : null;
+  const session = host ? withSelfHost(resolved.session, host) : resolved.session;
   try {
+    if (host) await host.reach(resolved.source.dbUrl);
     const sealed = {
       source: supabaseEndpoint({ dbUrl: resolved.source.dbUrl, supabaseUrl: resolved.source.supabaseUrl, serviceRoleKey: resolved.source.serviceRoleKey }, 'source'),
-      target: resolved.target ? supabaseEndpoint({ dbUrl: resolved.target.dbUrl, supabaseUrl: resolved.target.supabaseUrl, serviceRoleKey: resolved.target.serviceRoleKey }, 'target') : null,
+      target: host ? host.endpoint : resolved.target ? supabaseEndpoint({ dbUrl: resolved.target.dbUrl, supabaseUrl: resolved.target.supabaseUrl, serviceRoleKey: resolved.target.serviceRoleKey }, 'target') : null,
       allowOverwrite: true, onlyChanged: content.onlyChanged, selection: content.selection, rawSelection: content.rawSelection, keepSignIn: true,
       // A v2 bundle is strategy D (capsule, then the destination from the capsule); a v1 bundle has no capsule fields and stays a direct copy.
       ...(content.capsule ? { route: content.capsule.route, vaultDestinations: [content.capsule.vault], capsulePassword: content.capsule.password } : {}),
@@ -860,6 +884,16 @@ export async function defaultCopyEdge({ tokens, refs, stageDir, cli = 'supabase'
   return { functions, secrets: secrets.counts, names: secrets.names, secretValues: values };
 }
 
+/** Edge Functions onto the customer's own server. Secrets are not set there: their names are listed for the customer, and never counted as copied. */
+async function selfHostedEdge({ selfHosted, job, fetchImpl, env, onProgress, preload = null, note }) {
+  const source = { token: await job.signInSession.signIns.source.token(), ref: job.expectRefs.source };
+  const functions = await selfHosted.copyFunctions({ source, fetchImpl, cli: env.PB_SUPABASE_CLI || 'supabase', onProgress, preload,
+    workDir: joinPath(env.PB_STAGE_DIR || DEFAULT_STAGE_DIR, `fn-${randomUUID()}`) });
+  const secrets = await listSecrets({ token: source.token, ref: source.ref, fetchImpl });
+  if (secrets.length) note(`add these Edge Function secrets yourself in /opt/supabase-project/.env.functions: ${secrets.map(s => s.name).join(', ').slice(0, 3000)}`);
+  return { functions, secrets: { source: secrets.length, created: 0, kept: 0, reserved: 0, present: 0 }, complete: functions.matched === functions.source };
+}
+
 /**
  * Project settings (cloud/runner/project-settings.mjs), after the database, files and functions matched. The copier's own tokens, the
  * two locked projects. Counts and fixed words only; a refusal on one setting is reported for that setting and never fails the copy.
@@ -942,7 +976,7 @@ async function closeSignIns(job) {
 export async function runEnclaveJob({ env, getDefaultToken, getAttestationToken, getIdToken, exchangeToken, accessSecret, runCopy, fetchImpl, log = console.log, sleep, renewEveryMs = LOGIN_RENEW_INTERVAL_MS,
   receiveSealed = null, listSource = null, checkTarget = null, resolveSignIn = null, postReply = null, postRunLog = null,
   listInventory = null, postInventory = null, awaitPick = null, pickWaitMs = PICK_WAIT_MS, clock = Date.now,
-  requirePgCa = false, copyEdge = defaultCopyEdge, inspect = defaultInspect, copySettings = defaultCopySettings, readValue = null, enableWebhooks = prepareWebhooks, writeExtensions = null, capsule = null, bundleStore = null }) {
+  requirePgCa = false, copyEdge = defaultCopyEdge, inspect = defaultInspect, copySettings = defaultCopySettings, readValue = null, enableWebhooks = prepareWebhooks, writeExtensions = null, capsule = null, bundleStore = null, provision = null, reopen = null }) {
   let jobId = null, job = null, copyStarted = false, renewTimer = null;
   // The capsule this run made (storage capsules): its local file is removed at the end, whatever happens.
   let made = null;
@@ -1044,6 +1078,7 @@ export async function runEnclaveJob({ env, getDefaultToken, getAttestationToken,
       const before = job;
       at = 'signin';
       if (job.ping === true) {
+        if (content.signIn.target?.selfHost) fail('ping_not_for_selfhost');
         // Daily ping: the sign-ins are renewed, both databases are asked a few fixed read-only questions, the new bundle is saved, and that is all.
         // It returns here: nothing below (copy, preflight, destination check, capsule, storage) is ever reached by a ping.
         const outcome = await runPing({ job, content, resolveSignIn: during('signin', resolveSignIn), readValue: during('ping', readValue),
@@ -1064,6 +1099,13 @@ export async function runEnclaveJob({ env, getDefaultToken, getAttestationToken,
         catch (error) { throw scheduledStorageError(error); }
       } : null;
       job = await applyScheduledCopy(job, content, { listSource: during('source_list', listSource), checkTarget: during('destination_check', checkTarget), resolveSignIn, storage: renewStorage,
+        reopenHost: reopen && readValue ? ({ ref, saved }) => {
+          const host = reopen({ ref, saved, stageDir: env.PB_STAGE_DIR || DEFAULT_STAGE_DIR, runner: runnerIdentity(env), fetchImpl, note });
+          return { ...host, reach: during('selfhost', async sourceDbUrl => {
+            const db = String(await readValue(sourceDbUrl, SOURCE_SIZE_SQL) ?? '').trim();
+            await host.connect({ dbBytes: /^[0-9]{1,18}$/.test(db) ? Number(db) : fail('selfhost_size_unknown') });
+          }) };
+        } : null,
         saveBundle: async session => { scheduleSaved = await saveScheduleBundle({ job: before, session, runnerKey, keep, provider, getDefaultToken, exchangeToken, fetchImpl, bundleStore, log }); } });
       if (job.signInSession?.preflight) notePreflight(job.signInSession.preflight);
       note(`scheduled run, projects checked: ${job.expectRefs.source} -> ${job.expectRefs.target}`);
@@ -1242,6 +1284,12 @@ export async function runEnclaveJob({ env, getDefaultToken, getAttestationToken,
           resolveSignIn: trackSignIn(during('signin', resolveSignIn)), earlySignIns: earlyExchangedSignIns, pick, inspect: during('access_check', inspect), peek: readValue ? during('destination_check', peekDestination) : null, vector: readValue ? during('destination_check', checkVector) : null, extensions: readValue ? during('destination_check', checkExtensions) : null, destCapacity: readValue ? during('destination_check', checkDestCapacity) : null, destParams: readValue ? during('destination_check', checkDestParams) : null,
           // Storage capsules: the customer's storage sign-in, finished and checked here (only when this copier has the storage connectors).
           storage: capsule ? vault => connectStorage({ vault, clients: job.storageClients, exchange: capsule.exchange, quota: capsule.quota, managedVault: capsule.managedVault || null, fetchImpl }) : null,
+          selfHost: provision && readValue ? during('selfhost', async ({ config, sourceDbUrl }) => {
+            onPhase('selfhost');
+            const [db, files] = await Promise.all([readValue(sourceDbUrl, SOURCE_SIZE_SQL), readValue(sourceDbUrl, SOURCE_STORAGE_BYTES_SQL)]);
+            const bytes = [db, files].map(v => (/^[0-9]{1,18}$/.test(String(v ?? '').trim()) ? Number(String(v).trim()) : fail('selfhost_size_unknown')));
+            return provision({ config, dataBytes: bytes[0] + bytes[1], stageDir: env.PB_STAGE_DIR || DEFAULT_STAGE_DIR, runner: runnerIdentity(env), fetchImpl, note });
+          }) : null,
           onTest: early ? (id, status, extra = {}) => early.set(id, { status, ...extra }) : null });
       } catch (error) {
         // A refused early test is noted in the shared error path below (sealed and scheduled runs alike).
@@ -1275,6 +1323,7 @@ export async function runEnclaveJob({ env, getDefaultToken, getAttestationToken,
     const started = await post({ event: 'progress', phase: 'start' }, START_ATTEMPTS);
     if (!started.ok) log(logLine({ event: 'start_unacked', jobId, status: started.status }));
     copyStarted = true;
+    job.signInSession?.selfHost?.keep();
     const copy = copyOptions(job, env.PB_STAGE_DIR || DEFAULT_STAGE_DIR);
     // Which database mode this run uses, said in the customer's run log and in the finish report (counts only).
     const runMode = publicRunMode({ dumpMode: copy.dumpMode ?? 'full', rowsSkippedTables: copy.excludeTableData?.length ?? 0 });
@@ -1298,7 +1347,8 @@ export async function runEnclaveJob({ env, getDefaultToken, getAttestationToken,
     const onFunctions = f => onTransfer({ ...(lastSample || { bytesDone: 0, objectsDone: 0, objectsTotal: null }), functions: f });
     // Room at the destination, checked once the real database size is known and before anything is written. A read that fails
     // or an unverifiable plan never blocks (the copy then simply runs); only a clear shortfall does.
-    const destinationRoom = job.signInSession && job.expectRefs ? async dbBytes => {
+    const selfHosted = job.signInSession?.selfHost || null;
+    const destinationRoom = job.signInSession && job.expectRefs && !selfHosted ? async dbBytes => {
       const [cap, storageText] = await Promise.all([
         fetchDestinationCapacity({ token: await job.signInSession.signIns.target.token(), projectRef: job.expectRefs.target, fetchImpl }).catch(() => null),
         readValue && copy.source?.dbUrl ? readValue(copy.source.dbUrl, SOURCE_STORAGE_BYTES_SQL).catch(() => '0') : Promise.resolve('0'),
@@ -1325,7 +1375,7 @@ export async function runEnclaveJob({ env, getDefaultToken, getAttestationToken,
     // Database Webhooks: a trigger that calls Supabase's webhook function cannot be created on a destination that has them off, and one
     // such trigger would roll the whole copy back. Switch them on first, only when the source uses them and the destination lacks them.
     // This runs before anything is written, so a refusal stops the copy with the destination untouched.
-    if (job.signInSession && job.expectRefs && readValue && routeWritesTarget(job.route || 'direct')) {
+    if (job.signInSession && job.expectRefs && !selfHosted && readValue && routeWritesTarget(job.route || 'direct')) {
       at = 'webhooks';
       try {
         const hooks = await enableWebhooks({ sourceValue: sql => readValue(copy.source.dbUrl, sql), targetValue: sql => readValue(copy.target.dbUrl, sql),
@@ -1449,7 +1499,8 @@ export async function runEnclaveJob({ env, getDefaultToken, getAttestationToken,
       const started = Date.now();
       try {
         const signIns = job.signInSession.signIns;
-        const edge = await copyEdge({ tokens: { source: await signIns.source.token(), target: await signIns.target.token() },
+        const edge = selfHosted ? await selfHostedEdge({ selfHosted, job, fetchImpl, env, onProgress: onFunctions, preload: fromCapsule?.preloadFunction, note })
+          : await copyEdge({ tokens: { source: await signIns.source.token(), target: await signIns.target.token() },
           refs: job.expectRefs, stageDir: env.PB_STAGE_DIR || DEFAULT_STAGE_DIR, cli: env.PB_SUPABASE_CLI || 'supabase', secretValues: job.secretValues === true,
           onProgress: onFunctions, ...(fromCapsule ? { preload: fromCapsule.preloadFunction } : {}) });
         Object.assign(result, publicEdgeCounts(edge));
@@ -1507,7 +1558,7 @@ export async function runEnclaveJob({ env, getDefaultToken, getAttestationToken,
                 },
               });
         }
-        if (!functionsComplete(edge.functions, edge.secrets)) Object.assign(result, { verification: 'fail', error: 'functions_incomplete', phase: 'functions' });
+        if (!(selfHosted ? edge.complete : functionsComplete(edge.functions, edge.secrets))) Object.assign(result, { verification: 'fail', error: 'functions_incomplete', phase: 'functions' });
         else if (job.secretValues === true && !secretValuesComplete(edge.secretValues)) Object.assign(result, { verification: 'fail', error: 'secret_values_incomplete', phase: 'functions' });
       } catch (error) {
         // The sealed run log says what really went wrong (bounded codes only): the code, the first problem if a cleanup failure replaced it, and the cleanup detail.
@@ -1521,7 +1572,10 @@ export async function runEnclaveJob({ env, getDefaultToken, getAttestationToken,
     // Project settings (Auth, Data API, Storage, Realtime, Postgres, SSL, network restrictions): only once the data, files and functions
     // matched, so nothing is applied on the strength of a copy that failed. A refusal here is reported per setting and never changes the
     // Match: the data was already proven equal and settings can be redone.
-    if (result.verification === 'match' && job.signInSession && job.expectRefs) {
+    if (result.verification === 'match' && selfHosted) {
+      result.settings = null;
+      note('project settings (sign-in providers, email, API settings) are not copied to a self-hosted server: set them in /opt/supabase-project/.env');
+    } else if (result.verification === 'match' && job.signInSession && job.expectRefs) {
       onPhase('settings');
       const started = Date.now();
       try {
@@ -1551,6 +1605,7 @@ export async function runEnclaveJob({ env, getDefaultToken, getAttestationToken,
       result.scheduleSaved = await keepSchedule(job.keep);
       // Told to the control plane so a schedule is never recorded as a capsule one unless its bundle really carries the capsule (fixed word, no values).
       if (result.scheduleSaved === true && job.route === SCHEDULED_CAPSULE_ROUTE) result.scheduleCapsule = true;
+      if (result.scheduleSaved === true) selfHosted?.keepForSync();
     }
     if (made) await made.local.cleanup();
     await closeSignIns(job);

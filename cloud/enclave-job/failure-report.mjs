@@ -15,6 +15,7 @@ export const FAILURE_STAGES = Object.freeze([
   'schedule_bundle',   // a scheduled copy: opening the customer's saved, sealed sign-ins
   'handoff',           // waiting for the customer's sealed package
   'package',           // the sealed package was opened and is being read
+  'selfhost',          // creating the customer's own server and installing Supabase on it
   'signin',            // Supabase sign-ins / access tokens, the early test of every read
   'destination_check', // is the destination empty, or an earlier PortaBase copy of this source
   'access_check',      // Edge Functions and secret names readable on both projects

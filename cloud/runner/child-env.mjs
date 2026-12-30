@@ -10,6 +10,7 @@
 import { X509Certificate } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
+import { isTunnelHost } from './selfhost/tunnel-host.mjs';
 
 const fail = code => { throw Object.assign(new Error(code), { code }); };
 
@@ -174,6 +175,8 @@ export function postgresChildEnv(dbUrl, extra = {}, env = process.env, deps = {}
     PGHOST: url.hostname, PGPORT: url.port || '5432',
     PGUSER: decodeURIComponent(url.username), PGPASSWORD: decodeURIComponent(url.password),
     PGDATABASE: decodeURIComponent(url.pathname.replace(/^\//, '')) || 'postgres',
-    ...postgresSslEnv(url.searchParams.get('sslmode'), env, deps),
+    // Our own reserved name for the SSH tunnel to a self-hosted destination: the tunnel encrypts and proves the server, and its Postgres has
+    // no certificate. The name is not a real domain and the enclave's only way out refuses it, so nothing can travel outside the tunnel.
+    ...(isTunnelHost(url.hostname) ? { PGSSLMODE: 'disable' } : postgresSslEnv(url.searchParams.get('sslmode'), env, deps)),
   };
 }

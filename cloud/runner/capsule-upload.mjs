@@ -4,6 +4,7 @@
  *
  *   AWS S3        multipart upload, SigV4-signed here with node:crypto (no SDK), objects under <prefix>portabase/...
  *   Cloudflare R2 the same calls to a fixed host built from the account ID (path style, region auto)
+ *   Backblaze B2  the same calls to a fixed host built from the bucket's region (path style)
  *   Google Drive  resumable upload into a "Portabase Capsules" folder (scope drive.file: only files this app made)
  *   Dropbox       upload session (start / append_v2 / finish) to /Portabase/ (inside the app folder for an App-folder app)
  *   OneDrive      upload session into the app's own folder (special/approot)
@@ -16,7 +17,7 @@ import { open } from 'node:fs/promises';
 import { parseCapsuleFilename } from './capsule-build.mjs';
 
 const fail = (code, extra = {}) => { throw Object.assign(new Error(code), { code, ...extra }); };
-export const CAPSULE_PROVIDERS = Object.freeze(['standby-s3', 's3', 'r2', 'google-drive', 'dropbox', 'onedrive']);
+export const CAPSULE_PROVIDERS = Object.freeze(['standby-s3', 's3', 'r2', 'b2', 'google-drive', 'dropbox', 'onedrive']);
 
 /** Read [start, start+length) of a local file. */
 async function readPart(path, start, length) {
@@ -48,8 +49,24 @@ export function r2Host(accountId) {
   return `${accountId}.r2.cloudflarestorage.com`;
 }
 
-/** Where an S3 object lives: virtual-hosted style, path style for bucket names with dots (TLS wildcard). With `accountId`: Cloudflare R2, path style. */
-export function s3Url({ bucket, region, key, query = '', accountId = undefined }) {
+/**
+ * Backblaze B2 speaks the S3 API too: a fixed host built ONLY from the region shown in the bucket's Endpoint (for example us-west-004),
+ * path style. Bucket names: 6 to 63 characters, no dots.
+ */
+export const B2_REGION_RE = /^[a-z]{2}-[a-z]{2,12}-\d{3}$/;
+export const B2_BUCKET_RE = /^[a-z0-9][a-z0-9-]{4,61}[a-z0-9]$/;
+export function b2Host(region) {
+  if (typeof region !== 'string' || !B2_REGION_RE.test(region)) fail('capsule_storage_unsupported');
+  return `s3.${region}.backblazeb2.com`;
+}
+
+/** Where an S3 object lives: virtual-hosted style, path style for bucket names with dots (TLS wildcard). With `accountId`: Cloudflare R2, path style. With `b2`: Backblaze B2, path style. */
+export function s3Url({ bucket, region, key, query = '', accountId = undefined, b2 = false }) {
+  if (b2) {
+    if (typeof bucket !== 'string' || !B2_BUCKET_RE.test(bucket)) fail('capsule_storage_unsupported');
+    const host = b2Host(region), path = `/${bucket}/${encodeKey(key)}`;
+    return { url: `https://${host}${path}${query ? `?${query}` : ''}`, host, path };
+  }
   if (accountId !== undefined) {
     if (typeof bucket !== 'string' || !R2_BUCKET_RE.test(bucket)) fail('capsule_storage_unsupported');
     const host = r2Host(accountId), path = `/${bucket}/${encodeKey(key)}`;
@@ -84,7 +101,7 @@ const S3_PART = 64 * 1024 * 1024;
 async function s3Request(fetchImpl, auth, { method, key, query = '', body, step, extraHeaders = {}, accept = [] }) {
   const r2 = auth.provider === 'r2';
   const region = r2 ? R2_REGION : auth.region;
-  const { url, host, path } = s3Url({ bucket: auth.bucket, region, key, query, ...(r2 ? { accountId: auth.accountId } : {}) });
+  const { url, host, path } = s3Url({ bucket: auth.bucket, region, key, query, ...(r2 ? { accountId: auth.accountId } : {}), ...(auth.provider === 'b2' ? { b2: true } : {}) });
   const headers = signS3({ method, host, path, query, body: body || Buffer.alloc(0), region, accessKeyId: auth.accessKeyId, secretAccessKey: auth.secretAccessKey, sessionToken: auth.sessionToken || null, extraHeaders });
   const res = await fetchImpl(url, { method, headers, ...(body ? { body } : {}), redirect: 'error' }).catch(() => fail('capsule_upload_unreachable', { step }));
   if (!res.ok && !accept.includes(res.status)) status(res, step);
@@ -97,11 +114,14 @@ async function s3Request(fetchImpl, auth, { method, key, query = '', body, step,
  * guard alone applies), and `If-None-Match: *` on the request that completes the upload (S3 refuses with 412, or 409 while another upload
  * of the same key is completing). Either one is the fixed code capsule_name_taken. Nothing is deleted, ever, but the abort of THIS
  * unfinished multipart upload below.
+ * Backblaze B2 documents no conditional write, so the second guard cannot be relied on there: the HEAD must answer "not found", and a key
+ * that may not read stops the run (capsule_storage_needs_read). The read-back needs that permission anyway.
  */
 const NAME_TAKEN = 'capsule_name_taken';
 async function s3KeyIsFree(fetchImpl, auth, key) {
   const res = await s3Request(fetchImpl, auth, { method: 'HEAD', key, step: 'exists', accept: [403, 404] });
   if (res.ok) fail(NAME_TAKEN);
+  if (auth.provider === 'b2' && res.status !== 404) fail('capsule_storage_needs_read');
 }
 
 async function uploadS3({ file, size, name, auth, fetchImpl, chunkBytes = S3_PART }) {
@@ -122,7 +142,7 @@ async function uploadS3({ file, size, name, auth, fetchImpl, chunkBytes = S3_PAR
       if (size === 0) break;
     }
     const done = Buffer.from(`<CompleteMultipartUpload>${parts.join('')}</CompleteMultipartUpload>`);
-    const completed = await s3Request(fetchImpl, auth, { method: 'POST', key, query: `uploadId=${qid}`, body: done, step: 'complete', extraHeaders: { 'If-None-Match': '*' }, accept: [409, 412] });
+    const completed = await s3Request(fetchImpl, auth, { method: 'POST', key, query: `uploadId=${qid}`, body: done, step: 'complete', ...(auth.provider === 'b2' ? {} : { extraHeaders: { 'If-None-Match': '*' } }), accept: [409, 412] });
     if (completed.status === 409 || completed.status === 412) fail(NAME_TAKEN);
     const text = await completed.text();
     if (/<Code>(PreconditionFailed|ConditionalRequestConflict)<\/Code>/.test(text)) fail(NAME_TAKEN);
@@ -132,6 +152,7 @@ async function uploadS3({ file, size, name, auth, fetchImpl, chunkBytes = S3_PAR
     throw error;
   }
   if (auth.provider === 'r2') return { provider: 'r2', ref: { bucket: auth.bucket, region: R2_REGION, key }, where: `r2://${auth.bucket}/${key}` };
+  if (auth.provider === 'b2') return { provider: 'b2', ref: { bucket: auth.bucket, region: auth.region, key }, where: `b2://${auth.bucket}/${key}` };
   return { provider: 's3', ref: { bucket: auth.bucket, region: auth.region, key }, where: `s3://${auth.bucket}/${key}` };
 }
 async function downloadS3({ ref, auth, fetchImpl }) {
@@ -246,8 +267,11 @@ async function downloadOneDrive({ ref, auth, fetchImpl }) {
   return res.body;
 }
 
-const UPLOADERS = { s3: uploadS3, r2: uploadS3, 'google-drive': uploadDrive, dropbox: uploadDropbox, onedrive: uploadOneDrive };
-const DOWNLOADERS = { s3: downloadS3, r2: downloadS3, 'google-drive': downloadDrive, dropbox: downloadDropbox, onedrive: downloadOneDrive };
+/** R2 and B2 share the S3 code: the auth says which host rules apply. */
+const withProvider = (provider, auth) => (provider === 'r2' || provider === 'b2' ? { ...auth, provider } : auth);
+
+const UPLOADERS = { s3: uploadS3, r2: uploadS3, b2: uploadS3, 'google-drive': uploadDrive, dropbox: uploadDropbox, onedrive: uploadOneDrive };
+const DOWNLOADERS = { s3: downloadS3, r2: downloadS3, b2: downloadS3, 'google-drive': downloadDrive, dropbox: downloadDropbox, onedrive: downloadOneDrive };
 
 const xmlVal = (chunk, tag) => {
   const m = new RegExp(`<${tag}>([^<]*)</${tag}>`).exec(chunk);
@@ -301,7 +325,7 @@ async function listDrive({ auth, fetchImpl }) {
   return sortNewest(out);
 }
 
-const LISTERS = { s3: listS3, r2: listS3, 'google-drive': listDrive, dropbox: listDropbox };
+const LISTERS = { s3: listS3, r2: listS3, b2: listS3, 'google-drive': listDrive, dropbox: listDropbox };
 
 /** List saved `.pbenc` capsules in the customer's storage, newest first. */
 export async function listCapsules({ provider, auth, fetchImpl = globalThis.fetch }) {
@@ -311,7 +335,7 @@ export async function listCapsules({ provider, auth, fetchImpl = globalThis.fetc
     return Array.isArray(rows) ? rows.map(row => ({ ...row, lineage: parseCapsuleFilename(row?.name || '') })) : rows;
   }
   const list = LISTERS[provider] || fail('unsupported_storage_provider');
-  const rows = await list({ auth: provider === 'r2' ? { ...auth, provider: 'r2' } : auth, fetchImpl });
+  const rows = await list({ auth: withProvider(provider, auth), fetchImpl });
   return Array.isArray(rows) ? rows.map(row => ({ ...row, lineage: parseCapsuleFilename(row?.name || '') })) : rows;
 }
 
@@ -322,7 +346,7 @@ export async function uploadCapsule({ provider, file, size, name, auth, fetchImp
     return auth.upload({ file, size, name });
   }
   const up = UPLOADERS[provider] || fail('unsupported_storage_provider');
-  return up({ file, size, name, auth: provider === 'r2' ? { ...auth, provider: 'r2' } : auth, fetchImpl, ...(chunkBytes ? { chunkBytes } : {}) });
+  return up({ file, size, name, auth: withProvider(provider, auth), fetchImpl, ...(chunkBytes ? { chunkBytes } : {}) });
 }
 
 /** The uploaded capsule as a byte stream, read back from the customer's storage (for the SHA-256 check). */
@@ -334,7 +358,7 @@ export async function downloadCapsule({ provider, ref, auth, fetchImpl = globalT
     return body;
   }
   const down = DOWNLOADERS[provider] || fail('unsupported_storage_provider');
-  const body = await down({ ref, auth: provider === 'r2' ? { ...auth, provider: 'r2' } : auth, fetchImpl });
+  const body = await down({ ref, auth: withProvider(provider, auth), fetchImpl });
   if (!body) fail('capsule_upload_refused', { step: 'read_back' });
   return body;
 }

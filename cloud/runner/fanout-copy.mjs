@@ -45,6 +45,7 @@ import {
 import {
   captureExtras, compareExtras, countsOf, destinationInventory, EXTRAS_SECTION_HEADER, extrasSectionBlocks, inventoryOf, migrationsHead, newSkipCounters,
 } from './platform-extras.mjs';
+import { backupEnd, checkBackupEnd, DUMP_TABLES_SQL, missingTables, openSharedSnapshot, parseBackupEnd, parseDumpTables, snapshotCommands } from './dump-snapshot.mjs';
 import { packArchive, unpackArchive } from './fanout-archive.mjs';
 import { newFileKey, openSealedFile, sealingStream } from './sealed-file.mjs';
 import { APP_SCHEMA_FILTER, fixupRoutines } from './routine-fixup.mjs';
@@ -117,7 +118,9 @@ export function runQuiet(command, args, { env, stdoutPath, captureStdout = false
     // exitCode: the tool's numeric exit status only (null when killed by a signal), kept for diagnostics.
     const toolError = (code, exitCode = null) => Object.assign(new Error(code), { code, exitCode: Number.isInteger(exitCode) ? exitCode : null });
     child.once('error', () => reject(toolError('tool_unavailable')));
-    child.once('exit', code => piped.then(() => inputError ? reject(inputError)
+    // 'close', not 'exit': exit can come before the last stdout/stderr has been read, and a captured value would then be
+    // cut short or empty with no error (a source's pgmq queues were left out of the backup this way).
+    child.once('close', code => piped.then(() => inputError ? reject(inputError)
       : code === 0 ? resolve(Buffer.concat(chunks).toString('utf8'))
       : reject(toolError(probed ? stderrProbe.code : 'tool_failed', code)), () => reject(toolError('tool_output_failed', code))));
   });
@@ -150,10 +153,10 @@ const PSQL_FAILURE_CLASSES = Object.freeze([
   ['too_large', /too large|string buffer|total size/i],
 ]);
 export const classifyPsqlLine = line => PSQL_FAILURE_CLASSES.find(([, re]) => re.test(line))?.[0] || 'other';
-const sourceValue = async (dbUrl, sql) => {
+const sourceValue = async (dbUrl, sql, snapshot = null) => {
   let klass = null;
   try {
-    return (await runQuiet(psqlCommand(), [...PSQL_VALUE, '--command', sql], { env: readOnly(dbUrl), captureStdout: true,
+    return (await runQuiet(psqlCommand(), [...PSQL_VALUE, ...snapshotCommands(snapshot), '--command', sql], { env: readOnly(dbUrl), captureStdout: true,
       onStderrLine: line => { if (!klass) klass = classifyPsqlLine(line); } })).trim();
   } catch (error) {
     if (error && typeof error === 'object') error.diag = { exitCode: Number.isInteger(error.exitCode) ? error.exitCode : null, class: klass || 'silent' };
@@ -161,7 +164,7 @@ const sourceValue = async (dbUrl, sql) => {
   }
 };
 /** Read-only single value from the source (exported for the sealed copy: the source's table and bucket lists). */
-export const readSourceValue = sourceValue;
+export const readSourceValue = (dbUrl, sql) => sourceValue(dbUrl, sql);
 /**
  * The copier's one write before the copy (owner 2026-11-24, "Auto-Enable Required Database Extensions in Destination"): run the
  * given CREATE EXTENSION statements on the destination, in one psql call that stops at the first error. Only enableExtensionsSql makes sql.
@@ -183,10 +186,10 @@ export async function writeTargetExtensions(dbUrl, sql) {
  * q_/a_ table's columns and rows (COPY TO STDOUT into a runner-local file).
  * Returns null when the source has no pgmq extension.
  */
-export async function dumpPgmq(dbUrl, workDir, { excludePairs = [] } = {}) {
-  if (!await sourceValue(dbUrl, PGMQ_VERSION_SQL)) return null;
+export async function dumpPgmq(dbUrl, workDir, { excludePairs = [], snapshot = null } = {}) {
+  if (!await sourceValue(dbUrl, PGMQ_VERSION_SQL, snapshot)) return null;
   let meta;
-  try { meta = JSON.parse(await sourceValue(dbUrl, PGMQ_META_SQL) || '[]'); } catch { fail('pgmq_meta_unreadable'); }
+  try { meta = JSON.parse(await sourceValue(dbUrl, PGMQ_META_SQL, snapshot)); } catch { fail('pgmq_meta_unreadable'); }
   const queues = parseQueues(meta);
   const skip = new Set(excludePairs.filter(([schema]) => schema === 'pgmq').map(([, table]) => table));
   const tables = [];
@@ -194,11 +197,11 @@ export async function dumpPgmq(dbUrl, workDir, { excludePairs = [] } = {}) {
     for (const table of queueTables(queue)) {
       if (skip.has(table)) continue;
       let columns;
-      try { columns = JSON.parse(await sourceValue(dbUrl, columnsSql(table))); } catch { fail('pgmq_columns_unreadable'); }
+      try { columns = JSON.parse(await sourceValue(dbUrl, columnsSql(table), snapshot)); } catch { fail('pgmq_columns_unreadable'); }
       if (columns === null) continue; // table absent on the source (e.g. archive never created)
       if (!Array.isArray(columns) || !columns.length || columns.some(c => typeof c !== 'string')) fail('pgmq_columns_unreadable');
       const dataPath = join(workDir, `pgmq-${tables.length}.copy`);
-      await runQuiet(psqlCommand(), [...PSQL_VALUE, '--command', copyOutSql(table, columns)], { env: readOnly(dbUrl), stdoutPath: dataPath });
+      await runQuiet(psqlCommand(), [...PSQL_VALUE, ...snapshotCommands(snapshot), '--command', copyOutSql(table, columns)], { env: readOnly(dbUrl), stdoutPath: dataPath });
       tables.push({ table, columns, dataPath });
     }
   }
@@ -209,13 +212,13 @@ export async function dumpPgmq(dbUrl, workDir, { excludePairs = [] } = {}) {
  * Read the platform-schema extras from the SOURCE (read-only): triggers and policies on Supabase-owned tables, cron jobs and
  * the migration history (platform-extras.mjs). The migration rows stream into a runner-local file, like pgmq's.
  */
-export async function dumpExtras(dbUrl, workDir) {
+export async function dumpExtras(dbUrl, workDir, { snapshot = null } = {}) {
   // search_path=pg_catalog makes the server write every name schema-qualified (a trigger's function, a policy's helper), so the text
   // still resolves in the restore session, whose own search_path pg_dump empties.
   const env = pgEnv(dbUrl, { PGOPTIONS: '-c default_transaction_read_only=on -c search_path=pg_catalog' });
   return captureExtras({
-    value: async sql => (await runQuiet(psqlCommand(), [...PSQL_VALUE, '--command', sql], { env, captureStdout: true })).trim(),
-    copyOut: (sql, path) => runQuiet(psqlCommand(), [...PSQL_VALUE, '--command', sql], { env, stdoutPath: path }),
+    value: async sql => (await runQuiet(psqlCommand(), [...PSQL_VALUE, ...snapshotCommands(snapshot), '--command', sql], { env, captureStdout: true })).trim(),
+    copyOut: (sql, path) => runQuiet(psqlCommand(), [...PSQL_VALUE, ...snapshotCommands(snapshot), '--command', sql], { env, stdoutPath: path }),
     migrationsPath: join(workDir, 'extras-migrations.copy'),
   });
 }
@@ -224,11 +227,11 @@ export async function dumpExtras(dbUrl, workDir) {
 export const readDestinationExtras = dbUrl => destinationInventory({ value: sql => sourceValue(dbUrl, sql) });
 
 /** Append the extras section to backup.sql: clear-down, policies, cron, triggers, then the migration history. */
-async function writeExtrasSection(out, write, extras) {
+async function writeExtrasSection(append, write, extras) {
   await write(`\n${EXTRAS_SECTION_HEADER}\n${extrasSectionBlocks(extras).join('\n')}\n`);
   if (extras.migrations.present) {
     await write(`${migrationsHead(extras.migrations.columns)}\n`);
-    await appendFileTo(out, extras.migrations.path);
+    await append(extras.migrations.path);
     await write('\\.\n');
   }
 }
@@ -238,18 +241,19 @@ async function writeExtrasSection(out, write, extras) {
  * one WriteStream each leave listeners on it (MaxListenersExceededWarning).
  * `once` adds and removes its own drain listener.
  */
-export async function appendFileTo(out, path) {
+export async function appendFileTo(out, path, onChunk = null) {
   for await (const chunk of createReadStream(path)) {
+    onChunk?.(chunk);
     if (!out.write(chunk)) await once(out, 'drain');
   }
 }
 
 /** Append the pgmq section to backup.sql: create-if-missing, COPY rows, reset sequences. */
-async function writePgmqSection(out, write, pgmq) {
+async function writePgmqSection(append, write, pgmq) {
   await write(`\n${PGMQ_SECTION_HEADER}\nCREATE EXTENSION IF NOT EXISTS "pgmq";\n${pgmq.queues.map(queueCreateSql).join('\n')}\n`);
   for (const { table, columns, dataPath } of pgmq.tables) {
     await write(`${copyInHeader(table, columns)}\n`);
-    await appendFileTo(out, dataPath);
+    await append(dataPath);
     await write(`\\.\n${resetSequenceSql(table)}\n`);
   }
 }
@@ -299,10 +303,16 @@ export async function dumpDatabase(dbUrl, outPath, { excludeTables = [], exclude
   let pruned = { droppedRelations: [], droppedObjects: 0 };
   const ownership = createOwnershipTransform();
   let pgmq = null, extras = null;
+  // Tables the backup must hold rows for, and the one moment every source read below shares.
+  let snapshot = null, tables = [], backupTotals = null;
+  const withRows = dumpMode !== 'schema-only';
+  const readTables = async () => parseDumpTables(await sourceValue(dbUrl, DUMP_TABLES_SQL, snapshot?.id));
   const report = pct => { if (onProgress) try { onProgress(pct); } catch { /* progress is best effort */ } };
   // Size estimate for byte progress (a count, read-only); unknown -> step boundaries only.
   const estimate = onProgress ? await Promise.resolve().then(() => sizeOf(dbUrl)).catch(() => null) : null;
   try {
+    snapshot = await openSharedSnapshot({ command: psqlCommand(), args: PSQL_VALUE, env: readOnly(dbUrl) });
+    if (withRows) tables = await readTables();
     // The capture helper builds a full process.env copy; pg_dump gets the minimal one instead.
     const dumpToFile = async (cmd, args, path) => {
       const span = onProgress ? DUMP_SPANS[basename(path)] : null;
@@ -320,7 +330,9 @@ export async function dumpDatabase(dbUrl, outPath, { excludeTables = [], exclude
         const winOwnFile = process.platform === 'win32';
         if (winOwnFile) await rm(path, { force: true });
         const lockArgs = cmd === 'pg_dump' && !args.some(a => String(a).startsWith('--lock-wait-timeout')) ? ['--lock-wait-timeout=60000'] : [];
-        const finalArgs = [...args, ...lockArgs, ...(winOwnFile ? ['--file', path] : [])];
+        // Schema and rows from the shared snapshot (pg_dumpall has no such option: roles are read on their own).
+        const snapshotArgs = basename(path) !== '.roles.raw.sql' && snapshot ? [`--snapshot=${snapshot.id}`] : [];
+        const finalArgs = [...args, ...lockArgs, ...snapshotArgs, ...(winOwnFile ? ['--file', path] : [])];
         const out = await runQuiet(cmd, finalArgs,
           { env: pgEnv(dbUrl, { PGOPTIONS: `-c default_transaction_read_only=on -c statement_timeout=${dumpTimeoutMs}` }), ...(winOwnFile ? {} : { stdoutPath: path }) });
         // pg_dump / pg_dumpall write their completion marker as the very last line: a part that stopped early cannot
@@ -344,15 +356,25 @@ export async function dumpDatabase(dbUrl, outPath, { excludeTables = [], exclude
     // Two independent read-only source reads (own connections, own output files): run together. Both settle before
     // any error is raised, so no read is left running while the run cleans up; pgmq's error wins when both fail.
     const [pgmqRead, extrasRead] = await Promise.allSettled([
-      dumpMode === 'schema-only' ? null : dumpPgmq(dbUrl, parts, { excludePairs: pairs }),
-      dumpMode === 'data-only' ? null : dumpExtras(dbUrl, parts)]);
+      dumpMode === 'schema-only' ? null : dumpPgmq(dbUrl, parts, { excludePairs: pairs, snapshot: snapshot?.id }),
+      dumpMode === 'data-only' ? null : dumpExtras(dbUrl, parts, { snapshot: snapshot?.id })]);
     if (pgmqRead.status === 'rejected') throw pgmqRead.reason;
     if (extrasRead.status === 'rejected') throw extrasRead.reason;
     pgmq = pgmqRead.value; extras = extrasRead.value;
+    if (withRows && !snapshot) {
+      // No shared moment: a table dropped during the dump is not missing, so only tables there before and after count.
+      const after = new Set((await readTables()).map(([schema, name]) => relKey(schema, name)));
+      tables = tables.filter(([schema, name]) => after.has(relKey(schema, name)));
+    }
+    // Every source read is done: let the source's snapshot go before the slower local work.
+    await snapshot?.close();
     report(88);
     // A path (archive mode) or an open Writable (streaming mode: the compressor input).
     const out = typeof outPath === 'string' ? createWriteStream(outPath, { flags: 'wx', mode: 0o600 }) : outPath;
-    const write = text => new Promise((resolve, reject) => out.write(text, error => error ? reject(error) : resolve()));
+    // Counts what is really written, to check it against the source's tables and to close the file with its totals.
+    const written = createDumpRowCounter();
+    const write = text => new Promise((resolve, reject) => { written.write(text); out.write(text, error => error ? reject(error) : resolve()); });
+    const append = path => appendFileTo(out, path, written.write);
     const sqlFiles = result.files.filter(name => {
       if (!name.endsWith('.sql')) return false;
       if (dumpMode === 'schema-only' && name === 'data.sql') return false;
@@ -372,16 +394,35 @@ export async function dumpDatabase(dbUrl, outPath, { excludeTables = [], exclude
         await write(text.split('\n').map(line => ownership.apply(line)).filter(line => line !== null).join('\n'));
         continue;
       }
-      await appendFileTo(out, join(parts, file));
+      await append(join(parts, file));
     }
     // After all ordinary data, before deferred ownership.
-    if (pgmq?.queues.length) await writePgmqSection(out, write, pgmq);
+    if (pgmq?.queues.length) await writePgmqSection(append, write, pgmq);
     // After every ordinary object (a trigger needs its function, a policy its helper), before deferred ownership.
-    if (extras) await writeExtrasSection(out, write, extras);
+    if (extras) await writeExtrasSection(append, write, extras);
     await write(ownership.tail());
+    await write('\n');
+    const { counts, openCopyAtEnd } = written.finish();
+    if (openCopyAtEnd) fail('backup_structure_invalid');
+    if (withRows) {
+      const expected = [...tables, ...(pgmq?.tables || []).map(({ table }) => ['pgmq', table])];
+      const missing = missingTables(expected, counts, [...pairs, ...pruned.droppedRelations, ...dataPairs]);
+      // `missing` is a count for the private run record; names stay here.
+      if (missing.length) throw Object.assign(new Error('dump_table_missing'), { code: 'dump_table_missing', missing: missing.length });
+    }
+    const closing = backupEnd(counts);
+    backupTotals = closing.end;
+    await write(closing.line);
     await new Promise((resolve, reject) => { out.once('error', reject); out.end(resolve); });
-  } finally { await rm(parts, { recursive: true, force: true }); }
-  return { excludedRelations: [...pairs, ...pruned.droppedRelations], prunedObjects: pruned.droppedObjects,
+  } catch (error) {
+    // The session holding the snapshot dropped, so the reads that needed it failed: say that, not a bare tool_failed.
+    if (error?.code === 'tool_failed' && await snapshot?.lost()) fail('dump_snapshot_lost');
+    throw error;
+  } finally {
+    await snapshot?.close();
+    await rm(parts, { recursive: true, force: true });
+  }
+  return { backupEnd: backupTotals, sharedSnapshot: Boolean(snapshot), excludedRelations: [...pairs, ...pruned.droppedRelations], prunedObjects: pruned.droppedObjects,
     owners: { ...ownership.counts },
     ...(pgmq ? { pgmq: { queues: pgmq.queues.length, tables: pgmq.tables.length } } : {}),
     // Counts for the run record; the names and hashes db_verify compares stay apart so they never reach the log.
@@ -528,7 +569,7 @@ export const ROW_MISMATCH_LIST_MAX = 200;
 const quoteIdent = name => `"${String(name).replaceAll('"', '""')}"`;
 const relKey = (schema, name) => JSON.stringify([schema, name]);
 
-const COPY_HEADER_RE = /^COPY ("(?:[^"]|"")+")\.("(?:[^"]|"")+")(?:\s+\([^)]*\))?\s+FROM stdin;$/;
+const COPY_HEADER_RE = /^COPY ("(?:[^"]|"")+")\.("(?:[^"]|"")+")(?:\s+\(.*\))?\s+FROM stdin;$/;
 const unquoteIdent = quoted => quoted.slice(1, -1).replaceAll('""', '"');
 
 /**
@@ -541,17 +582,20 @@ const unquoteIdent = quoted => quoted.slice(1, -1).replaceAll('""', '"');
 export function createDumpRowCounter() {
   const counts = new Map();
   let hasDataSection = false;
+  let end = null; // the backup's own end line, only while nothing follows it
   let inCopyKey = null;
   let inCopyCount = 0;
   let carry = Buffer.alloc(0);
   let carryLong = false;
 
   const handleHeaderLine = lineBuf => {
-    const end = lineBuf.length > 0 && lineBuf[lineBuf.length - 1] === 0x0d ? lineBuf.length - 1 : lineBuf.length;
-    if (end === 0) return;
+    const length = lineBuf.length > 0 && lineBuf[lineBuf.length - 1] === 0x0d ? lineBuf.length - 1 : lineBuf.length;
+    if (length === 0) return;
+    end = null;
     const first = lineBuf[0];
     if (first !== 0x53 /* S */ && first !== 0x2d /* - */ && first !== 0x43 /* C */) return;
-    const line = lineBuf.subarray(0, end).toString('utf8');
+    const line = lineBuf.subarray(0, length).toString('utf8');
+    if (first === 0x2d) end = parseBackupEnd(line);
     if (line === 'SET session_replication_role = replica;' || line === PGMQ_SECTION_HEADER) {
       hasDataSection = true;
       return;
@@ -634,7 +678,7 @@ export function createDumpRowCounter() {
     // psql would load the rows it has and report nothing wrong, so this is the one fault only a read of the dump finds.
     const openCopyAtEnd = inCopyKey !== null;
     if (inCopyKey !== null) { counts.set(inCopyKey, inCopyCount); inCopyKey = null; }
-    return { hasDataSection, counts, openCopyAtEnd };
+    return { hasDataSection, counts, openCopyAtEnd, end };
   };
 
   return { write, finish };
@@ -1089,6 +1133,8 @@ export async function runFanoutCopy(options, deps = {}) {
   // Names and hashes of the platform-schema extras the source held (platform-extras.mjs), compared in db_verify; never logged.
   let extrasInventory = null;
   const grants = deps.grantInventory || grantInventory;
+  /** For the run record: were the source reads one moment, or separate (this source could not share a snapshot)? */
+  const noteDump = dumped => { if (typeof dumped?.sharedSnapshot === 'boolean') details.sharedSnapshot = dumped.sharedSnapshot; };
   /** Source grants read with the dump (read-only), compared in db_verify. */
   const startSourceGrants = () => {
     const promise = grants(options.source.dbUrl);
@@ -1122,8 +1168,9 @@ export async function runFanoutCopy(options, deps = {}) {
           return;
         }
         const kind = kindByKey.get(key);
-        if (kind === 'r' && !(t[0] === 'pgmq' && t[1] === 'meta')) {
-          full[i] = dumpSnapshot.counts.get(key) ?? 0;
+        // No block in the dump (an extension's own table): counted on the source, never assumed empty.
+        if (kind === 'r' && dumpSnapshot.counts.has(key) && !(t[0] === 'pgmq' && t[1] === 'meta')) {
+          full[i] = dumpSnapshot.counts.get(key);
           return;
         }
       }
@@ -1212,7 +1259,8 @@ export async function runFanoutCopy(options, deps = {}) {
       // its completion marker (dumpDatabase), the rebuilt SQL matched what the source produced (streamDump), and now
       // the encrypted file reads back block by block, end marker included, to the same size and SHA-256.
       step('backup_check');
-      const dumpSnapshot = await timed(timings, 'backup_check', () => checkSealedBackup(openBackup, digest));
+      const dumpSnapshot = await timed(timings, 'backup_check', () => checkSealedBackup(openBackup, digest, dumped?.backupEnd));
+      noteDump(dumped);
       const sourceRelations = await timed(timings, 'inventory', () => relations(options.source.dbUrl));
       const excludedRelations = [...excludePairs, ...(dumped?.excludedRelations || [])];
       details.excluded = { tables: excludePairs.length, prunedObjects: dumped?.prunedObjects || 0 };
@@ -1372,7 +1420,7 @@ export async function runFanoutCopy(options, deps = {}) {
   };
 
   /** Read the encrypted backup back from disk: every block authentic, the end marker present, same size and SHA-256. */
-  const checkSealedBackup = async (open, digest) => {
+  const checkSealedBackup = async (open, digest, expectedEnd = null) => {
     const sha256 = createHash('sha256'); let size = 0;
     const counter = createDumpRowCounter();
     try {
@@ -1380,10 +1428,8 @@ export async function runFanoutCopy(options, deps = {}) {
     } catch (error) { if (error?.code) throw error; fail('backup_check_failed'); }
     if (size !== digest.size || sha256.digest('hex') !== digest.sha256) fail('backup_check_mismatch');
     const snapshot = counter.finish();
-    // Structure check, inside the runner, on the decrypted dump: every table's data block is closed. Only pass or
-    // fail leaves the runner; no name, row or value does.
-    if (snapshot.openCopyAtEnd) fail('backup_structure_invalid');
-    details.backupCheck = { bytes: size, ok: true, structure: 'ok', ...(snapshot.hasDataSection ? { snapshotTables: snapshot.counts.size } : {}) };
+    const endLine = checkBackupEnd(snapshot, expectedEnd);
+    details.backupCheck = { bytes: size, ok: true, structure: 'ok', endLine, ...(snapshot.hasDataSection ? { snapshotTables: snapshot.counts.size } : {}) };
     return snapshot;
   };
 
@@ -1403,7 +1449,10 @@ export async function runFanoutCopy(options, deps = {}) {
       const dumped = await timed(timings, 'dump', () => dump(options.source.dbUrl, backupPath, { excludeTables, excludeTableData, dumpMode, dumpTimeoutMs, workDir: stage, onProgress: progress.dump }));
       progress.dumpDone();
       // Source relation set taken with the dump, so later source changes cannot fail the comparison.
-      const dumpSnapshot = dumpMode === 'schema-only' ? null : await countDumpFileRows(backupPath).catch(() => null);
+      noteDump(dumped);
+      const readBack = await countDumpFileRows(backupPath).catch(error => { if (dumped?.backupEnd) throw error; return null; });
+      if (readBack) details.backupCheck = { ok: true, structure: 'ok', endLine: checkBackupEnd(readBack, dumped?.backupEnd) };
+      const dumpSnapshot = dumpMode === 'schema-only' ? null : readBack;
       const sourceRelations = await timed(timings, 'inventory', () => relations(options.source.dbUrl));
       const excludedRelations = [...excludePairs, ...(dumped?.excludedRelations || [])];
       details.excluded = { tables: excludePairs.length, prunedObjects: dumped?.prunedObjects || 0 };
@@ -1493,6 +1542,7 @@ export async function runFanoutCopy(options, deps = {}) {
     if (details.error !== 'transfer_budget_reached') step('done');
   } catch (error) {
     details.error = safeErrorCode(error, 'copy_failed');
+    if (details.error === 'dump_table_missing') details.dumpTablesMissing = error.missing;
     if (isStorageFailure(error, details.phase)) {
       // Private fine code (console key hint) + the fixed summary reason; error becomes the reason.
       details.storageError ??= safeErrorCode(error, 'storage_failed');

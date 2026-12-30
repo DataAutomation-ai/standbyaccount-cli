@@ -11,7 +11,7 @@
  * it), checked during the preflight, and forgotten at the end. Nothing here logs a token, a key, a file name or a provider's reply.
  */
 import { checkCapsule, buildCapsule, capsuleDump, capsuleStorageReader, extractCapsuleSqlGz, extractFunction, openCapsule, verifyCapsuleContents } from '../runner/capsule-build.mjs';
-import { R2_ACCOUNT_RE, R2_BUCKET_RE, R2_REGION, downloadCapsule, listCapsules, signS3, s3Url, uploadCapsule } from '../runner/capsule-upload.mjs';
+import { B2_BUCKET_RE, B2_REGION_RE, R2_ACCOUNT_RE, R2_BUCKET_RE, R2_REGION, downloadCapsule, listCapsules, signS3, s3Url, uploadCapsule } from '../runner/capsule-upload.mjs';
 import { decryptSegments, encryptFileToPbenc, PBENC_EXTENSION, requireCapsulePassword, tapBytes, verifyPbencWithMasterKey } from '../../utility/capsule-stream-crypto.mjs';
 import { runEnclavePgRestoreDrill } from './pg-restore-drill.mjs';
 import { buildValidationBillOfLading } from './validation-receipt.mjs';
@@ -22,7 +22,7 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 
 export const CAPSULE_ROUTES = Object.freeze(['vault-only', 'vault-and-supabase', 'vault-to-supabase', 'capsule-restore']);
-export const CAPSULE_STORAGE = Object.freeze(['standby-s3', 's3', 'r2', 'google-drive', 'dropbox', 'onedrive']);
+export const CAPSULE_STORAGE = Object.freeze(['standby-s3', 's3', 'r2', 'b2', 'google-drive', 'dropbox', 'onedrive']);
 export const isCapsuleRoute = route => CAPSULE_ROUTES.includes(route);
 export const isRestoreRoute = route => route === 'capsule-restore';
 /** Does this route write the destination project? (B does not.) */
@@ -53,6 +53,7 @@ export function renewableVault(vault, storage) {
     return { provider: 's3', authMode: 'keys', bucket: vault.bucket, region: vault.region, prefix: vault.prefix || '', accessKeyId: vault.accessKeyId, secretAccessKey: vault.secretAccessKey };
   }
   if (vault?.provider === 'r2') { try { const v = r2CapsuleVault(vault); return { provider: 'r2', accountId: v.accountId, bucket: v.bucket, accessKeyId: v.accessKeyId, secretAccessKey: v.secretAccessKey }; } catch { return null; } }
+  if (vault?.provider === 'b2') { try { const { prefix, ...kept } = b2CapsuleVault(vault); return kept; } catch { return null; } }
   return null;
 }
 
@@ -80,6 +81,21 @@ export function r2CapsuleVault(v) {
   return { provider: 'r2', accountId: v.accountId, bucket: v.bucket, prefix: R2_PREFIX, accessKeyId: v.accessKeyId, secretAccessKey: v.secretAccessKey };
 }
 
+const B2_KEY_ID_RE = /^[A-Za-z0-9]{12,64}$/;
+const B2_SECRET_RE = /^[A-Za-z0-9+/_-]{24,128}$/;
+/** Backblaze B2 vault, strictly checked: exactly { provider: 'b2', region, bucket, accessKeyId, secretAccessKey }, plus the fixed folder this function adds. */
+export function b2CapsuleVault(v) {
+  const bad = () => fail('capsule_storage_unsupported');
+  if (v === null || typeof v !== 'object' || Array.isArray(v) || v.provider !== 'b2') bad();
+  if (Object.keys(v).some(k => !['provider', 'region', 'bucket', 'prefix', 'accessKeyId', 'secretAccessKey'].includes(k))) bad();
+  if (typeof v.region !== 'string' || !B2_REGION_RE.test(v.region)) bad();
+  if (typeof v.bucket !== 'string' || !B2_BUCKET_RE.test(v.bucket)) bad();
+  if (v.prefix !== undefined && v.prefix !== R2_PREFIX) bad();
+  if (typeof v.accessKeyId !== 'string' || !B2_KEY_ID_RE.test(v.accessKeyId)) bad();
+  if (typeof v.secretAccessKey !== 'string' || !B2_SECRET_RE.test(v.secretAccessKey)) bad();
+  return { provider: 'b2', region: v.region, bucket: v.bucket, prefix: R2_PREFIX, accessKeyId: v.accessKeyId, secretAccessKey: v.secretAccessKey };
+}
+
 export function capsuleVaults(sealed) {
   const vaults = Array.isArray(sealed.vaultDestinations) ? sealed.vaultDestinations : [];
   if (vaults.length < 1 || vaults.length > 4) fail('capsule_storage_required');
@@ -87,6 +103,7 @@ export function capsuleVaults(sealed) {
     if (!CAPSULE_STORAGE.includes(vault.provider)) fail('capsule_storage_unsupported');
     if (vault.provider === 's3' && vault.authMode === 'oidc') fail('capsule_storage_unsupported');
     if (vault.provider === 'r2') return r2CapsuleVault(vault);
+    if (vault.provider === 'b2') return b2CapsuleVault(vault);
     return vault;
   });
 }
@@ -113,11 +130,12 @@ async function probeS3(vault, fetchImpl) {
   fail('capsule_storage_refused', { http: res.status });
 }
 
-/** Cloudflare R2: is the key pair accepted for this bucket? Reads one key name at most; writes nothing. Same calls as S3, fixed host. */
+/** Cloudflare R2 and Backblaze B2: is the key pair accepted for this bucket? Reads one key name at most; writes nothing. Same calls as S3, fixed host. */
 async function probeR2(vault, fetchImpl) {
   const query = 'list-type=2&max-keys=1';
-  const { host, path } = s3Url({ bucket: vault.bucket, region: R2_REGION, key: '', accountId: vault.accountId });
-  const headers = signS3({ method: 'GET', host, path, query, region: R2_REGION, accessKeyId: vault.accessKeyId, secretAccessKey: vault.secretAccessKey });
+  const b2 = vault.provider === 'b2', region = b2 ? vault.region : R2_REGION;
+  const { host, path } = s3Url({ bucket: vault.bucket, region, key: '', ...(b2 ? { b2: true } : { accountId: vault.accountId }) });
+  const headers = signS3({ method: 'GET', host, path, query, region, accessKeyId: vault.accessKeyId, secretAccessKey: vault.secretAccessKey });
   let res;
   try { res = await fetchImpl(`https://${host}${path}?${query}`, { method: 'GET', headers, redirect: 'error' }); } catch { fail('capsule_storage_unreachable'); }
   if (res.ok) return 'checked';
@@ -146,6 +164,7 @@ export async function connectStorage({ vault, clients, exchange, refresh = null,
   }
   if (vault.provider === 's3') return { provider: 's3', auth: vault, check: await probeS3(vault, fetchImpl) };
   if (vault.provider === 'r2') { const auth = r2CapsuleVault(vault); return { provider: 'r2', auth, check: await probeR2(auth, fetchImpl) }; }
+  if (vault.provider === 'b2') { const auth = b2CapsuleVault(vault); return { provider: 'b2', auth, check: await probeR2(auth, fetchImpl) }; }
   const client = clients?.[vault.provider];
   if (!client) fail('capsule_storage_not_configured');
   let token;
@@ -178,21 +197,21 @@ export async function connectStorage({ vault, clients, exchange, refresh = null,
 
 /**
  * A scheduled run's storage failure, as the control plane should see it (owner review 2026-11-28). Only a REAL refusal pauses the agent
- * at once ("storage_again": the customer must act): a refused renewal (HTTP 400/401/403 from the provider), refused S3 or R2 keys, or a
+ * at once ("storage_again": the customer must act): a refused renewal (HTTP 400/401/403 from the provider), refused S3, R2 or B2 keys, or a
  * bucket that is gone (it will not come back by itself; the customer makes one or sets up a new agent). A storage that could not be reached
  * or answered something unusable (network error, timeout, 408, 429, 5xx, SlowDown) is its own fixed code and counts as an ordinary failed
  * run (two in a row pause it as failed_twice). Any other code is not about the storage account and passes through unchanged.
  * Live runs never use this: their codes stay as they were.
  */
 export function scheduledStorageError(error) {
-  const word = { capsule_refresh_failed: 'schedule_storage_expired', capsule_s3_keys_refused: 'schedule_storage_expired', capsule_s3_no_bucket: 'schedule_storage_expired',
+  const word = { capsule_refresh_failed: 'schedule_storage_expired', capsule_s3_keys_refused: 'schedule_storage_expired', capsule_s3_no_bucket: 'schedule_storage_expired', capsule_storage_needs_read: 'schedule_storage_expired',
     capsule_storage_unreachable: 'schedule_storage_unreachable', capsule_storage_refused: 'schedule_storage_unreachable' }[error?.code];
   return word ? Object.assign(new Error(word), { code: word }) : error;
 }
 
-/** The same rule for the upload itself on Amazon S3 or Cloudflare R2: HTTP 403 on a write the keys must be able to do is a real refusal. */
+/** The same rule for the upload itself on Amazon S3, Cloudflare R2 or Backblaze B2: HTTP 403 on a write the keys must be able to do is a real refusal. */
 export function scheduledUploadError(error, provider) {
-  return (provider === 's3' || provider === 'r2') && error?.code === 'capsule_upload_refused' && error?.http === 403
+  return ['s3', 'r2', 'b2'].includes(provider) && error?.code === 'capsule_upload_refused' && error?.http === 403
     ? Object.assign(new Error('schedule_storage_expired'), { code: 'schedule_storage_expired' }) : error;
 }
 

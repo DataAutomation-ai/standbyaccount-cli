@@ -15,6 +15,7 @@ import { pipeline } from 'node:stream/promises';
 import { objectFileName } from './fanout-archive.mjs';
 import { DEFAULT_COPIERS, DEFAULT_MAX_ATTEMPTS, fanOut, hexAssignment, md5Hex } from './md5-fanout.mjs';
 import { peekBody, supabaseAuthFailure, supabaseAuthHeaders, validateElevatedKey } from '../../utility/supabase-keys.mjs';
+import { isTunnelHost } from './selfhost/tunnel-host.mjs';
 
 const fail = code => { throw Object.assign(new Error(code), { code }); };
 const STREAM_UPLOAD_BYTES = 32 * 1024 * 1024;
@@ -27,7 +28,7 @@ export const objectId = (bucket, name) => createHash('sha256').update(`portabase
 function baseUrl(url) {
   let parsed;
   try { parsed = new URL(url); } catch { fail('invalid_storage_url'); }
-  if (parsed.protocol !== 'https:' && !['localhost', '127.0.0.1'].includes(parsed.hostname)) fail('invalid_storage_url');
+  if (parsed.protocol !== 'https:' && !['localhost', '127.0.0.1'].includes(parsed.hostname) && !isTunnelHost(parsed.hostname)) fail('invalid_storage_url');
   return parsed.origin;
 }
 
